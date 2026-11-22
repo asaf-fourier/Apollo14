@@ -131,6 +131,11 @@ class Projector:
         last = int(jnp.max(indices_rev))
         return float(wavelengths[first]), float(wavelengths[last])
 
+    def beam_basis(self):
+        """``(local_x, local_y)`` of the beam cross-section: ``beam_width``
+        runs along ``local_x``, ``beam_height`` along ``local_y``."""
+        return self._compute_basis()
+
     def _compute_basis(self, direction=None):
         """Compute the beam cross-section basis vectors for a given direction."""
         unit_direction = normalize(
@@ -293,6 +298,7 @@ class FovGrid:
     def __init__(self, base_direction, x_fov, y_fov, num_x, num_y):
         directions_grid, angles_grid = _build_scan_grid(
             base_direction, x_fov, y_fov, num_x, num_y)
+        self.base_direction = normalize(base_direction)   # (3,)
         self.directions_grid = directions_grid    # (num_y, num_x, 3)
         self.angles_grid = angles_grid            # (num_y, num_x, 2)
         self.num_x = num_x
@@ -338,15 +344,26 @@ def scan_directions(base_direction, x_fov, y_fov, num_x, num_y):
     return _build_scan_grid(base_direction, x_fov, y_fov, num_x, num_y)
 
 
-def _build_scan_grid(base_direction, x_fov, y_fov, num_x, num_y):
-    base_unit_direction = normalize(base_direction)
+def scan_axes(base_direction):
+    """Rotation axes of the FOV scan about ``base_direction``.
 
+    A scan direction at angles ``(angle_x, angle_y)`` is ``base`` rotated by
+    ``angle_y`` about ``axis_y`` first, then by ``angle_x`` about ``axis_x``
+    (right-handed Rodrigues rotations). Returns ``(axis_x, axis_y)``.
+    """
+    base_unit_direction = normalize(base_direction)
     reference_axis = jnp.where(
         jnp.abs(base_unit_direction[2]) < 0.9,
         jnp.array([0.0, 0.0, 1.0]),
         jnp.array([1.0, 0.0, 0.0]))
     axis_x = normalize(jnp.cross(base_unit_direction, reference_axis))
     axis_y = normalize(jnp.cross(axis_x, base_unit_direction))
+    return axis_x, axis_y
+
+
+def _build_scan_grid(base_direction, x_fov, y_fov, num_x, num_y):
+    base_unit_direction = normalize(base_direction)
+    axis_x, axis_y = scan_axes(base_unit_direction)
 
     x_angles = (jnp.linspace(-x_fov / 2, x_fov / 2, num_x)
                 if num_x > 1 else jnp.array([0.0]))

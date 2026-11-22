@@ -60,6 +60,7 @@ from apollo14.perseus import (
     PERSEUS_MIRROR_STACK_SPAN,
     PERSEUS_NUM_MIRRORS,
     PERSEUS_PROJECTOR_DIRECTION,
+    perseus_design_parameters,
     spacings_for_count,
 )
 from apollo14.projector import FovGrid, PlayNitrideLed
@@ -69,7 +70,12 @@ from apollo14.units import deg, mm, nm
 from helios.adam import AdamConfig, adam_init, adam_step
 from helios.combiner_params import CombinerParams, ParamBounds, fwhm_to_sigma
 from helios.eyebox import trace_branch_over_fov
-from helios.io import ScanConfig, save_optimization_report, save_run
+from helios.io import (
+    ScanConfig,
+    save_optimization_report,
+    save_run,
+    save_system_snapshot,
+)
 from helios.jax_cache import enable_jax_compilation_cache
 from helios.merit import build_combiner_branch_routes
 from helios.perseus_params import build_parametrized_perseus
@@ -826,6 +832,33 @@ def main():
         },
     )
     print(f"\nSaved optimization report: {report_path}")
+
+    # Self-contained, reproducible description of the final system: units,
+    # design parameters, resolved geometry with in-plane axes, glass n(λ),
+    # projector, FOV and eyebox conventions, key distances.
+    final_pupil = next(element for element in final_system.elements
+                       if isinstance(element, RectangularPupil))
+    system_snapshot_path = save_system_snapshot(
+        run_dir,
+        system=final_system,
+        projector=PROJECTOR,
+        fov_grid=FOV_GRID,
+        eyebox={
+            "center": final_pupil.position,
+            "normal": final_pupil.normal,
+            "half_x": EYEBOX_HALF_X,
+            "half_y": EYEBOX_HALF_Y,
+            "nx": EYEBOX_NX,
+            "ny": EYEBOX_NY,
+            "eye_pupil_window_cells": KERNEL_SIZE_CELLS,
+        },
+        design_parameters=perseus_design_parameters(
+            glass_material=COMBINER_MATERIAL, num_mirrors=NUM_MIRRORS,
+            chassis_z=CHASSIS_Z),
+        builder="helios.perseus_params.build_parametrized_perseus "
+                "(examples/optimize_pupil_perseus.py: build_system)",
+    )
+    print(f"Saved system snapshot: {system_snapshot_path}")
 
     # Cell-centered axes matching the merit grid convention.
     pupil_x_mm = jnp.linspace(
