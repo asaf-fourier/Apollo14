@@ -273,11 +273,21 @@ TOLERANCE_MAX_RS_ERROR = 0.01
 TOLERANCE_RANDOM_SEED = 42
 
 # Optimizer budget PER MIRROR. BH_MAX_ITERATIONS is the display-only stage.
-# Local L-BFGS-B runs need 40–127 iterations (median ~50, 2026-11-16 probe);
-# 400 is never reached. A run cut off before converging makes scipy reject
-# the hop and discard its design, so never set this near that range.
 BH_MAX_ITERATIONS = 120
-BH_LOCAL_MAXITER = 400
+# Convergence tolerance (scipy L-BFGS-B ``ftol``) of every local search inside
+# basin hopping. scipy stops when Δmerit / max(|merit|, 1) ≤ ftol; our merits
+# are ~1e-5–1e-3, so the denominator is 1 and ftol acts as an ABSOLUTE Δmerit.
+# Atlas's default 1e-8 is then ~0.01% of the merit per iteration and stops
+# searches part-way down shallow valleys, so basin hopping compares unfinished
+# local minima (mirror 0, 2026-11-26: full pipeline 8.0e-4 at 1e-8 vs 3.2e-4
+# at 1e-12, worst 10–36° R 20% → 5%; ~2× the wall time). At 1e-12 searches run
+# until the float32 merit stops registering improvement.
+BH_LOCAL_TOL = 1e-12
+# Iteration cap per local search. With BH_LOCAL_TOL = 1e-12 searches need up to
+# ~210 iterations (Balzers) and ~310 (PLD with tunable index), 2026-11-26 probe.
+# A run cut off before converging makes scipy reject the hop and discard its
+# design, so keep this well above that range.
+BH_LOCAL_MAXITER = 1000
 # Hop size in normalized [0, 1] thickness space. 0.2 explores widely, which
 # suits the display-only search (best 4.2e-5 vs 7.2e-5 at 0.05); once the
 # suppression terms are on, small steps refine the found basin instead of
@@ -793,7 +803,7 @@ def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
             reporter.start_stage(label)
             print(f"    mirror {mirror_index}: stage '{label}' — suppression weight "
                   f"{suppression_weight:g}, {hops} hops (step {stepsize:g}) × "
-                  f"L-BFGS-B ≤{BH_LOCAL_MAXITER} it",
+                  f"L-BFGS-B ≤{BH_LOCAL_MAXITER} it, ftol {BH_LOCAL_TOL:g}",
                   flush=True)
         with (_report_basin_local_searches(reporter) if LBFGS_PROGRESS
               else nullcontext()):
@@ -801,7 +811,8 @@ def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
                 method="basin_hopping", max_iterations=hops,
                 robust=ROBUST_BASIN_HOPPING, num_samples=ROBUST_OPTIMIZATION_SAMPLES,
                 stepsize=stepsize, temperature=BH_TEMPERATURE,
-                local_maxiter=BH_LOCAL_MAXITER, callback=hop_progress)
+                local_maxiter=BH_LOCAL_MAXITER, local_tol=BH_LOCAL_TOL,
+                callback=hop_progress)
         regions = {region.name: region for region in result_bh.regions}
         stage_log.append(dict(
             stage=label, suppression_weight=suppression_weight, hops=hops,
@@ -1433,7 +1444,8 @@ def main():
               for region in MONITORED_REGIONS) + ")" if MONITORED_REGIONS else "")
           + f", unpolarized, {band[0]:.0f}–{band[1]:.0f} nm, weight {SUPPRESSION_WEIGHT:g} "
             f"(ramp {', '.join(f'{w:g}' for w in SUPPRESSION_WEIGHT_RAMP)})")
-    print(f"budget/mirror : basin_hopping {BH_MAX_ITERATIONS}×{BH_LOCAL_MAXITER} display-only"
+    print(f"budget/mirror : basin_hopping {BH_MAX_ITERATIONS}×{BH_LOCAL_MAXITER} "
+          f"(ftol {BH_LOCAL_TOL:g}) display-only"
           f"{' (robust)' if ROBUST_BASIN_HOPPING else ' (nominal)'} step {BH_STEPSIZE:g}, "
           f"{len(SUPPRESSION_WEIGHT_RAMP) + 1}×{RAMP_HOPS} ramp hops step {RAMP_STEPSIZE:g}, "
           f"T={BH_TEMPERATURE:g}, robust lbfgs polish {POLISH_MAX_ITERATIONS} "
@@ -1584,6 +1596,7 @@ def main():
             "basin_hopping": {
                 "max_iterations": BH_MAX_ITERATIONS,
                 "local_maxiter": BH_LOCAL_MAXITER,
+                "local_tol": BH_LOCAL_TOL,
                 "stepsize": BH_STEPSIZE, "ramp_stepsize": RAMP_STEPSIZE,
                 "temperature": BH_TEMPERATURE,
             },
