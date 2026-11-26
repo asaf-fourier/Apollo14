@@ -111,7 +111,7 @@ THICKNESS_BOUNDS_NM = (20.0, 200.0)
 # Fixed-dispersion films used by the active seed (see design_mirror).
 HIGH_INDEX_MATERIAL = Materials.balzers.Nb2O5
 # LOW_INDEX_MATERIAL = Materials.balzers.Al2O3
-LOW_INDEX_MATERIAL = Materials.moveon.SiO2
+LOW_INDEX_MATERIAL = Materials.balzers.SiO2
 
 # The targets are weak (~2%) partial mirrors, so the seed must start in a
 # low-reflectance basin. A QWOT H/L stack is a high reflector (seed Rs up to

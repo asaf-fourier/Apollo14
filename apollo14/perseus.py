@@ -124,10 +124,10 @@ PERSEUS_COMBINER_HEIGHT = float(               # chassis y (holds the stack)
 # top face by half the extra height along the tilted axis; move the projector
 # by the same vector so it keeps exactly that air clearance. (A fixed y left
 # the projector 0.66 mm inside the glass when the height went 12 → 16 mm.)
-_PROJECTOR_LAYOUT_COMBINER_HEIGHT = 12.0 * mm
-_PROJECTOR_LAYOUT_POSITION = jnp.array([7.0 * mm, 31.0 * mm, 0.6 * mm])
-PERSEUS_BASE_LIGHT_POSITION = _PROJECTOR_LAYOUT_POSITION + rotate_vectors(
-    jnp.array([0.0, (PERSEUS_COMBINER_HEIGHT - _PROJECTOR_LAYOUT_COMBINER_HEIGHT) / 2.0, 0.0]),
+PERSEUS_PROJECTOR_LAYOUT_COMBINER_HEIGHT = 12.0 * mm
+PERSEUS_PROJECTOR_LAYOUT_POSITION = jnp.array([7.0 * mm, 31.0 * mm, 0.6 * mm])
+PERSEUS_BASE_LIGHT_POSITION = PERSEUS_PROJECTOR_LAYOUT_POSITION + rotate_vectors(
+    jnp.array([0.0, (PERSEUS_COMBINER_HEIGHT - PERSEUS_PROJECTOR_LAYOUT_COMBINER_HEIGHT) / 2.0, 0.0]),
     X_AXIS, -PERSEUS_PANTOSCOPIC_TILT,
 )
 # The projector and its attached aperture move with the extended entry side,
@@ -185,6 +185,84 @@ def spacings_for_count(num_mirrors: int,
     if stack_span is None:
         stack_span = PERSEUS_MIRROR_Y_SPACING * (num_mirrors - 1)
     return jnp.full((num_mirrors - 1,), stack_span / (num_mirrors - 1))
+
+
+def perseus_design_parameters(*, glass_material: Material,
+                              num_mirrors: int = PERSEUS_NUM_MIRRORS,
+                              chassis_z: float = PERSEUS_CHASSIS_Z,
+                              pantoscopic_tilt: float = PERSEUS_PANTOSCOPIC_TILT,
+                              projector_tilt: float = PERSEUS_PROJECTOR_TILT,
+                              ) -> dict:
+    """The Perseus design-intent parameters, as a JSON-ready dict (mm / deg).
+
+    These are the build inputs — the constants above, plus the per-build
+    overrides — that :func:`build_perseus_geometry` turns into world
+    coordinates. Saved alongside the resolved geometry so a run records not
+    just *where* everything is but *why* (tilts, wafer pitch, clearances).
+    Values derived from others are listed under ``"derived"``.
+    """
+    def length(value) -> float:
+        return float(value) / mm
+
+    def angle(value) -> float:
+        return float(value) / deg
+
+    def point(value) -> list[float]:
+        return [length(component) for component in value]
+
+    return {
+        "projector": {
+            "tilt_from_straight_down_deg": angle(projector_tilt),
+            "tilt_axis": "world +x, counter-clockwise (toward +z / eye side)",
+            "beam_width_mm": length(PERSEUS_BEAM_WIDTH),
+            "beam_height_mm": length(PERSEUS_BEAM_HEIGHT),
+            "layout_position_mm": point(PERSEUS_PROJECTOR_LAYOUT_POSITION),
+            "layout_combiner_height_mm": length(PERSEUS_PROJECTOR_LAYOUT_COMBINER_HEIGHT),
+        },
+        "combiner": {
+            "num_mirrors": int(num_mirrors),
+            "glass": glass_material.name,
+            "center_mm": point(PERSEUS_COMBINER_CENTER),
+            "width_x_mm": length(PERSEUS_COMBINER_WIDTH),
+            "chassis_depth_z_mm": length(chassis_z),
+            "pantoscopic_tilt_deg": angle(pantoscopic_tilt),
+            "pantoscopic_tilt_pivot": "combiner center, about world +x, counter-clockwise",
+            "prism_angle_deg": angle(PERSEUS_PRISM_ANGLE),
+            "mirror_normal_angle_from_z_untilted_deg": angle(PERSEUS_MIRROR_NORMAL_ANGLE),
+            "mirror_z_extent_mm": length(PERSEUS_MIRROR_Z_EXTENT),
+            "wafer_thickness_mm": length(PERSEUS_WAFER_THICKNESS),
+            "wafer_angle_deg": angle(PERSEUS_WAFER_ANGLE),
+            "projector_glass_length_mm": length(PERSEUS_PROJECTOR_GLASS_LENGTH),
+            "top_to_first_mirror_mm": length(PERSEUS_TOP_TO_FIRST_MIRROR),
+            "ar_coating_reflectance": float(PERSEUS_AR_REFLECTANCE.values[0]),
+        },
+        "aperture": {
+            "offset_along_beam_mm": length(PERSEUS_APERTURE_OFFSET),
+            "drop_y_mm": length(PERSEUS_APERTURE_DROP_Y),
+            "height_shift_mm": length(PERSEUS_APERTURE_HEIGHT_SHIFT),
+            "outer_width_height_mm": point(PERSEUS_APERTURE_OUTER),
+            "inner_width_height_mm": point(PERSEUS_APERTURE_INNER),
+        },
+        "pupil": {
+            "eye_relief_mm": length(PERSEUS_EYE_RELIEF),
+            "eye_relief_reference": "combiner center z + chassis depth / 2 (untilted)",
+            "offset_x_mm": length(PERSEUS_PUPIL_OFFSET_X),
+            "center_y_mm": length(PERSEUS_PUPIL_CENTER_Y),
+            "width_mm": length(PERSEUS_PUPIL_WIDTH),
+            "height_mm": length(PERSEUS_PUPIL_HEIGHT),
+        },
+        "targets": {
+            "eyebox_size_mm": length(PERSEUS_EYEBOX_SIZE),
+            "fov_around_x_deg": angle(PERSEUS_FOV_AROUND_X),
+            "fov_around_projector_y_deg": angle(PERSEUS_FOV_AROUND_PROJECTOR_Y),
+        },
+        "derived": {
+            "mirror_y_spacing_mm": length(PERSEUS_MIRROR_Y_SPACING),
+            "mirror_stack_span_mm": length(PERSEUS_MIRROR_Y_SPACING * (num_mirrors - 1)),
+            "combiner_height_y_mm": length(PERSEUS_COMBINER_HEIGHT),
+            "light_position_mm": point(PERSEUS_LIGHT_POSITION),
+        },
+    }
 
 
 class PerseusGeometry(NamedTuple):

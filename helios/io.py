@@ -327,3 +327,347 @@ def save_optimization_report(
     path = run_dir / "optimization_report.json"
     path.write_text(json.dumps(report, indent=2))
     return path
+
+
+# ── Self-contained system snapshot (system.json) ────────────────────────────
+#
+# Unlike the run manifest / optimization report (compact, 6 significant
+# figures, internal units), the snapshot is written for *reproduction*:
+# explicit units, 9 significant figures (float32 round-trips exactly), every
+# planar surface's in-plane axes, the glass n(λ) table, and the FOV / eyebox
+# conventions. :func:`load_system_snapshot` rebuilds the system from it alone.
+
+SYSTEM_SNAPSHOT_FORMAT = "apollo14.system_snapshot/1"
+SNAPSHOT_SIGFIGS = 9
+SNAPSHOT_UNITS = {"length": "mm", "wavelength": "nm", "angle": "deg",
+                  "projector_radiance": "W/sr/m^2/nm (as measured)"}
+_MATERIAL_TABLE_RANGE_NM = (380.0, 800.0)
+
+
+def _precise(value) -> Any:
+    array = np.asarray(value, dtype=float).tolist()
+
+    def walk(item):
+        if isinstance(item, list):
+            return [walk(element) for element in item]
+        return _round_sig(item, SNAPSHOT_SIGFIGS)
+
+    return walk(array)
+
+
+def _git_status() -> dict:
+    repo = Path(apollo14.__file__).resolve().parent.parent
+    changed = subprocess.check_output(
+        ["git", "status", "--porcelain"], cwd=repo, text=True).splitlines()
+    return {"sha": _git_sha(), "dirty": bool(changed),
+            "changed_files": [line[3:] for line in changed]}
+
+
+def _axis_angles_deg(vector) -> list[float]:
+    """Angles between a unit vector and world +x, +y, +z, in degrees."""
+    unit_vector = np.asarray(vector, dtype=float)
+    unit_vector = unit_vector / np.linalg.norm(unit_vector)
+    return _precise(np.degrees(np.arccos(np.clip(unit_vector, -1.0, 1.0))))
+
+
+def _material_table(material) -> dict:
+    """n, k of ``material`` on its native grid (or 1 nm) within the visible."""
+    native_wavelengths_m = getattr(material, "_wl_m", None)
+    low_nm, high_nm = _MATERIAL_TABLE_RANGE_NM
+    if native_wavelengths_m is not None:
+        wavelengths_nm = np.asarray(native_wavelengths_m, dtype=float) * 1e9
+        in_range = (wavelengths_nm >= low_nm - 1e-6) & (wavelengths_nm <= high_nm + 1e-6)
+        wavelengths_nm = wavelengths_nm[in_range]
+    else:
+        wavelengths_nm = np.arange(low_nm, high_nm + 0.5, 1.0)
+    nk = np.asarray(material.compute_nk(jnp.asarray(wavelengths_nm * 1e-9)))
+    return {"wavelengths_nm": _precise(wavelengths_nm),
+            "n": _precise(np.real(nk)), "k": _precise(np.imag(nk))}
+
+
+def _planar_frame(normal) -> dict:
+    from apollo14.geometry import compute_local_axes
+    local_x, local_y = compute_local_axes(jnp.asarray(normal))
+    return {"local_x": _precise(local_x), "local_y": _precise(local_y),
+            "normal_angles_to_world_xyz_deg": _axis_angles_deg(normal)}
+
+
+def _snapshot_element(element) -> dict:
+    kind = type(element).__name__
+    entry = {"type": kind, "name": element.name}
+    if kind == "GlassBlock":
+        entry.update({
+            "position_mm": _precise(element.position),
+            "material": element.material.name,
+            "faces": [{
+                "name": face.name,
+                "position_mm": _precise(face.position),
+                "normal": _precise(face.normal),
+                **_planar_frame(face.normal),
+                "vertices_mm": _precise(face.vertices),
+                "coating_reflectance": {
+                    "wavelengths_nm": _precise(np.asarray(face.coating_reflectance.wavelengths) / 1e-6),
+                    "values": _precise(face.coating_reflectance.values),
+                },
+            } for face in element.faces],
+        })
+        return entry
+    if kind not in ("PartialMirror", "RectangularAperture", "RectangularPupil"):
+        raise ValueError(f"No snapshot serializer for element type {kind!r}")
+    entry.update({
+        "position_mm": _precise(element.position),
+        "normal": _precise(element.normal),
+        **_planar_frame(element.normal),
+        "width_mm": _round_sig(float(element.width), SNAPSHOT_SIGFIGS),
+        "height_mm": _round_sig(float(element.height), SNAPSHOT_SIGFIGS),
+        "size_convention": "width along local_x, height along local_y",
+    })
+    if kind == "RectangularAperture":
+        entry.update({
+            "inner_width_mm": _round_sig(float(element.inner_width), SNAPSHOT_SIGFIGS),
+            "inner_height_mm": _round_sig(float(element.inner_height), SNAPSHOT_SIGFIGS),
+        })
+    if kind == "PartialMirror":
+        entry["reflectance"] = {
+            "wavelengths_nm": _precise(np.asarray(element.wavelengths) / 1e-6),
+            "values": _precise(element.reflectance),
+        }
+        if element.curve is not None:
+            entry["curve"] = _serialize_curve(element.curve)
+    return entry
+
+
+def _snapshot_distances(system: OpticalSystem, projector: Projector) -> dict:
+    """Cross-check distances: mirror pitch, projector / pupil clearances."""
+    mirrors = [e for e in system.elements if type(e).__name__ == "PartialMirror"]
+    blocks = [e for e in system.elements if type(e).__name__ == "GlassBlock"]
+    apertures = [e for e in system.elements if type(e).__name__ == "RectangularAperture"]
+    pupils = [e for e in system.elements if type(e).__name__ == "RectangularPupil"]
+    projector_position = np.asarray(projector.position, dtype=float)
+    beam_direction = np.asarray(projector.direction, dtype=float)
+    beam_direction = beam_direction / np.linalg.norm(beam_direction)
+
+    def plane_distance(point, plane_position, plane_normal) -> float:
+        return float(abs(np.dot(np.asarray(point, dtype=float) - np.asarray(plane_position),
+                                np.asarray(plane_normal))))
+
+    mirror_centers = np.array([np.asarray(m.position, dtype=float) for m in mirrors])
+    center_steps = np.diff(mirror_centers, axis=0)
+    distances = {
+        "mirror_center_spacings_mm": _precise(np.linalg.norm(center_steps, axis=1)),
+        "mirror_plane_pitch_mm": _precise([
+            abs(float(np.dot(step, np.asarray(mirrors[index].normal))))
+            for index, step in enumerate(center_steps)]),
+        "projector_to_aperture_plane_along_beam_mm": {
+            aperture.name: _round_sig(float(
+                np.dot(np.asarray(aperture.position) - projector_position, np.asarray(aperture.normal))
+                / np.dot(beam_direction, np.asarray(aperture.normal))), SNAPSHOT_SIGFIGS)
+            for aperture in apertures},
+        "projector_to_face_planes_mm": {
+            f"{block.name}.{face.name}": _round_sig(
+                plane_distance(projector_position, face.position, face.normal), SNAPSHOT_SIGFIGS)
+            for block in blocks for face in block.faces},
+        "projector_to_mirror_centers_mm": {
+            mirror.name: _round_sig(float(np.linalg.norm(
+                np.asarray(mirror.position) - projector_position)), SNAPSHOT_SIGFIGS)
+            for mirror in mirrors},
+    }
+    for pupil in pupils:
+        distances[f"{pupil.name}_center_to_face_planes_mm"] = {
+            f"{block.name}.{face.name}": _round_sig(
+                plane_distance(pupil.position, face.position, face.normal), SNAPSHOT_SIGFIGS)
+            for block in blocks for face in block.faces}
+        distances[f"{pupil.name}_plane_to_mirror_centers_mm"] = {
+            mirror.name: _round_sig(
+                plane_distance(mirror.position, pupil.position, pupil.normal), SNAPSHOT_SIGFIGS)
+            for mirror in mirrors}
+    return distances
+
+
+def save_system_snapshot(
+    run_dir: Path | str,
+    *,
+    system: OpticalSystem,
+    projector: Projector,
+    fov_grid: FovGrid,
+    eyebox: dict,
+    design_parameters: dict | None = None,
+    builder: str | None = None,
+    filename: str = "system.json",
+) -> Path:
+    """Write a self-contained, reproducible description of the system.
+
+    ``eyebox`` holds ``center`` and ``normal`` (the plane the merit grid lies
+    on), ``half_x``/``half_y``, ``nx``/``ny`` and optionally
+    ``eye_pupil_window_cells``. ``design_parameters`` is the builder's
+    design-intent dict (e.g. :func:`apollo14.perseus.perseus_design_parameters`).
+    """
+    from apollo14.geometry import compute_local_axes
+    from apollo14.projector import scan_axes
+
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    materials = {system.env_material.name: _material_table(system.env_material)}
+    for element in system.elements:
+        material = getattr(element, "material", None)
+        if material is not None:
+            materials[material.name] = _material_table(material)
+
+    beam_local_x, beam_local_y = projector.beam_basis()
+    projector_entry = {
+        "position_mm": _precise(projector.position),
+        "direction": _precise(projector.direction),
+        "direction_angles_to_world_xyz_deg": _axis_angles_deg(projector.direction),
+        "local_x": _precise(beam_local_x),
+        "local_y": _precise(beam_local_y),
+        "beam_width_mm": _round_sig(float(projector.beam_width), SNAPSHOT_SIGFIGS),
+        "beam_height_mm": _round_sig(float(projector.beam_height), SNAPSHOT_SIGFIGS),
+        "size_convention": "beam_width along local_x, beam_height along local_y",
+        "nx": int(projector.nx),
+        "ny": int(projector.ny),
+        "cell_centered": bool(projector.cell_centered),
+        "falloff_x_per_rad": float(projector.falloff_x),
+        "falloff_y_per_rad": float(projector.falloff_y),
+        "spectrum": None,
+    }
+    if projector.spectrum is not None:
+        spectrum_wavelengths, spectrum_radiance = projector.spectrum
+        projector_entry["spectrum"] = {
+            "wavelengths_nm": _precise(np.asarray(spectrum_wavelengths) / 1e-6),
+            "radiance": _precise(spectrum_radiance),
+        }
+
+    scan_angles = np.asarray(fov_grid.angles_grid, dtype=float)
+    scan_axis_x, scan_axis_y = scan_axes(fov_grid.base_direction)
+    fov_entry = {
+        "base_direction": _precise(fov_grid.base_direction),
+        "axis_x": _precise(scan_axis_x),
+        "axis_y": _precise(scan_axis_y),
+        "x_fov_deg": _round_sig(float(np.degrees(np.ptp(scan_angles[:, :, 0]))), SNAPSHOT_SIGFIGS),
+        "y_fov_deg": _round_sig(float(np.degrees(np.ptp(scan_angles[:, :, 1]))), SNAPSHOT_SIGFIGS),
+        "num_x": int(fov_grid.num_x),
+        "num_y": int(fov_grid.num_y),
+        "convention": ("angles = linspace(-fov/2, +fov/2, num) endpoint-inclusive; "
+                       "direction = rotate(rotate(base, axis_y, angle_y), axis_x, angle_x), "
+                       "right-handed"),
+        "directions": _precise(np.asarray(fov_grid.flat_directions)),
+        "angles_deg": _precise(np.degrees(scan_angles.reshape(-1, 2))),
+    }
+
+    eyebox_center = jnp.asarray(eyebox["center"])
+    eyebox_normal = jnp.asarray(eyebox["normal"])
+    eyebox_local_x, eyebox_local_y = compute_local_axes(eyebox_normal)
+    eyebox_entry = {
+        "center_mm": _precise(eyebox_center),
+        "normal": _precise(eyebox_normal),
+        "local_x": _precise(eyebox_local_x),
+        "local_y": _precise(eyebox_local_y),
+        "size_mm": _precise([2 * float(eyebox["half_x"]), 2 * float(eyebox["half_y"])]),
+        "grid": [int(eyebox["nx"]), int(eyebox["ny"])],
+        "cell_pitch_mm": _precise([2 * float(eyebox["half_x"]) / int(eyebox["nx"]),
+                                   2 * float(eyebox["half_y"]) / int(eyebox["ny"])]),
+        "convention": "cell-centred grid; x along local_x, y along local_y",
+    }
+    if "eye_pupil_window_cells" in eyebox:
+        eyebox_entry["eye_pupil_window_cells"] = int(eyebox["eye_pupil_window_cells"])
+
+    snapshot = {
+        "format": SYSTEM_SNAPSHOT_FORMAT,
+        "units": SNAPSHOT_UNITS,
+        "provenance": {"git": _git_status(), "timestamp": datetime.now(UTC).isoformat(),
+                       "builder": builder},
+        "coordinate_frame": "world: +y up (toward projector), +z toward the eye",
+        "design_parameters": design_parameters,
+        "environment_material": system.env_material.name,
+        "materials": materials,
+        "elements": [_snapshot_element(element) for element in system.elements],
+        "projector": projector_entry,
+        "fov": fov_entry,
+        "eyebox": eyebox_entry,
+        "distances": _snapshot_distances(system, projector),
+    }
+    path = run_dir / filename
+    path.write_text(json.dumps(snapshot, indent=2) + "\n")
+    return path
+
+
+def load_system_snapshot(path: Path | str) -> dict:
+    """Rebuild the system described by a ``system.json`` snapshot.
+
+    Uses only the file: materials come from the stored n, k tables, not the
+    Atlas catalog. Returns a dict with ``system`` (:class:`OpticalSystem`),
+    ``projector`` (:class:`Projector`), ``fov_grid`` (:class:`FovGrid`) and the
+    raw ``snapshot``.
+    """
+    from atlas import Material
+
+    from apollo14.elements.aperture import RectangularAperture
+    from apollo14.elements.glass_block import GlassBlock, GlassFace
+    from apollo14.elements.partial_mirror import PartialMirror
+    from apollo14.elements.pupil import RectangularPupil
+    from apollo14.spectral import SpectralTable
+    from apollo14.units import deg, mm, nm
+
+    snapshot = json.loads(Path(path).read_text())
+    if snapshot.get("format") != SYSTEM_SNAPSHOT_FORMAT:
+        raise ValueError(f"Not a {SYSTEM_SNAPSHOT_FORMAT} file: {path}")
+
+    materials = {
+        name: Material.from_nk(name, table["wavelengths_nm"], table["n"], table["k"])
+        for name, table in snapshot["materials"].items()}
+
+    def vector(values, scale=1.0):
+        return jnp.asarray(values, dtype=jnp.float32) * scale
+
+    system = OpticalSystem(env_material=materials[snapshot["environment_material"]])
+    for entry in snapshot["elements"]:
+        kind = entry["type"]
+        if kind == "GlassBlock":
+            faces = [GlassFace(
+                name=face["name"], position=vector(face["position_mm"], mm),
+                normal=vector(face["normal"]), vertices=vector(face["vertices_mm"], mm),
+                coating_reflectance=SpectralTable(
+                    wavelengths=vector(face["coating_reflectance"]["wavelengths_nm"], nm),
+                    values=vector(face["coating_reflectance"]["values"])),
+            ) for face in entry["faces"]]
+            system.add(GlassBlock(name=entry["name"], position=vector(entry["position_mm"], mm),
+                                  material=materials[entry["material"]], faces=faces))
+            continue
+        planar = {"name": entry["name"], "position": vector(entry["position_mm"], mm),
+                  "normal": vector(entry["normal"]),
+                  "width": entry["width_mm"] * mm, "height": entry["height_mm"] * mm}
+        if kind == "PartialMirror":
+            system.add(PartialMirror(
+                **planar, reflectance=vector(entry["reflectance"]["values"]),
+                wavelengths=vector(entry["reflectance"]["wavelengths_nm"], nm)))
+        elif kind == "RectangularAperture":
+            system.add(RectangularAperture(
+                **planar, inner_width=entry["inner_width_mm"] * mm,
+                inner_height=entry["inner_height_mm"] * mm))
+        elif kind == "RectangularPupil":
+            system.add(RectangularPupil(**planar))
+        else:
+            raise ValueError(f"Unknown element type {kind!r} in {path}")
+
+    projector_entry = snapshot["projector"]
+    spectrum = None
+    if projector_entry["spectrum"] is not None:
+        spectrum = (vector(projector_entry["spectrum"]["wavelengths_nm"], nm),
+                    vector(projector_entry["spectrum"]["radiance"]))
+    projector = Projector(
+        position=vector(projector_entry["position_mm"], mm),
+        direction=vector(projector_entry["direction"]),
+        beam_width=projector_entry["beam_width_mm"] * mm,
+        beam_height=projector_entry["beam_height_mm"] * mm,
+        nx=projector_entry["nx"], ny=projector_entry["ny"],
+        falloff_x=projector_entry["falloff_x_per_rad"],
+        falloff_y=projector_entry["falloff_y_per_rad"],
+        spectrum=spectrum, cell_centered=projector_entry["cell_centered"])
+
+    fov_entry = snapshot["fov"]
+    fov_grid = FovGrid(vector(fov_entry["base_direction"]),
+                       fov_entry["x_fov_deg"] * deg, fov_entry["y_fov_deg"] * deg,
+                       num_x=fov_entry["num_x"], num_y=fov_entry["num_y"])
+    return {"system": system, "projector": projector, "fov_grid": fov_grid,
+            "snapshot": snapshot}
