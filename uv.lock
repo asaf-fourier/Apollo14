@@ -46,7 +46,7 @@ dependencies = [
     { name = "scipy-stubs" },
 ]
 wheels = [
-    { filename = "atlas-0.1.0-py3-none-any.whl", hash = "sha256:59e5f6bf1ba7e7f21ed47e1d199c2bc9431c82c15c81ecf0a32dab0893ba18a9" },
+    { filename = "atlas-0.1.0-py3-none-any.whl", hash = "sha256:eec1c4394ebcc547e6c8c4c4e0352662a6aff60ba772cb11e8799f9be2a62b63" },
 ]
 
 [package.metadata]

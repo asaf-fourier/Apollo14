@@ -20,11 +20,15 @@ mirror in the stack**, hands Atlas everything it needs to find its coating:
   fit toward the wavelengths that actually carry light;
 - **substrate/medium** — the mirror is embedded in index-matched ophthalmic
   glass (``GLASS``, N-BASF2), so the coating sits glass-on-both-sides;
+- **film materials** — the high/low-index pair comes from ``COATING_MATERIALS``,
+  one of the :class:`CoatingMaterials` presets (``BALZERS``: fixed-dispersion
+  Nb2O5/SiO2; ``PLD``: tunable TiO2/Al2O3 whose film indices are optimized too);
 - **angular suppression** — besides matching ``R(λ)`` for s light at the
   display angles, each coating keeps Rp low there and keeps unpolarized
-  reflection low at ``SUPPRESSION_REGIONS`` (10–36° and 60–75° by default: the
-  angles at which ambient light reflects into TIR ghosts, from
-  ``visualize_perseus_sun.py``), via an Atlas ``MultiTarget``.
+  reflection low at ``SUPPRESSION_REGIONS`` (10–36° by default: the last
+  reflection of the TIR ghosts traced in ``visualize_perseus_sun.py``), via an
+  Atlas ``MultiTarget``. ``MONITORED_REGIONS`` (60–75°, the ghosts' first
+  reflection) are reported but not optimized.
 
 Each mirror is designed in stages: basin hopping on the display alone, then
 warm-started basin hopping through ``SUPPRESSION_WEIGHT_RAMP`` up to
@@ -58,12 +62,15 @@ Run::
 import json
 import time
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 # Import atlas BEFORE jax so its XLA multi-core flag takes effect (see
 # atlas/__init__.py). apollo14 (which imports jax) is imported after.
-from atlas import Layer, Materials, MultiTarget, OpticalDesigner, Target, example_output_dir
+from atlas import (
+    Layer, Material, Materials, MultiTarget, OpticalDesigner, Target, example_output_dir,
+)
 from atlas.core.stack import Stack
 from atlas.core.tmm import _precompute_fixed_nk_data, compute_rt_polarized
 from atlas.optimizers.lbfgs import LBFGSOptimizer
@@ -107,27 +114,155 @@ NUM_ANGLES = 5                      # AOI samples across the swept range
 # Alternating high/low-index films (DBR-style contrast) in GLASS.
 NUM_SEED_FILMS = 11                 # 11 films hold the display fit AND the suppression
 # NUM_SEED_FILMS = 15
-THICKNESS_BOUNDS_NM = (20.0, 200.0)
-# Fixed-dispersion films used by the active seed (see design_mirror).
-HIGH_INDEX_MATERIAL = Materials.balzers.Nb2O5
-# LOW_INDEX_MATERIAL = Materials.balzers.Al2O3
-LOW_INDEX_MATERIAL = Materials.balzers.SiO2
+THICKNESS_BOUNDS_NM = (15.0, 200.0)
+
+
+# ── Coating materials (switch with COATING_MATERIALS below) ─────────────────
+
+@dataclass(frozen=True)
+class CoatingMaterials:
+    """The high/low-index film pair of the seed stack, plus its index settings.
+
+    Materials are named by their Atlas catalog path (``"balzers.Nb2O5"``) and
+    resolved on first use, so a configuration whose data files are missing
+    does not break the script while another configuration is selected.
+
+    Fixed-dispersion pairs need only the two names. Tunable pairs (PLD) also
+    need, per film type, a ``seed_index`` and ``index_bounds`` — the design
+    variable is the film's index at the *material's own* reference wavelength
+    (Atlas ``n_param``) — and an ``index_tolerance`` (Gaussian 1σ) used by the
+    robust polish and the Monte Carlo. The bounds must lie inside the measured
+    recipe range: outside it Atlas clamps the index, its gradient is zero and
+    the optimizer cannot move it.
+    """
+    name: str
+    high_index_material_path: str
+    low_index_material_path: str
+    high_seed_index: float | None = None
+    low_seed_index: float | None = None
+    high_index_bounds: tuple[float, float] | None = None
+    low_index_bounds: tuple[float, float] | None = None
+    index_tolerance: float = 0.005
+
+    @staticmethod
+    def _resolve(path: str) -> Material:
+        material = Materials
+        for attribute in path.split("."):
+            material = getattr(material, attribute)
+        return material
+
+    @property
+    def high_index_material(self) -> Material:
+        return self._resolve(self.high_index_material_path)
+
+    @property
+    def low_index_material(self) -> Material:
+        return self._resolve(self.low_index_material_path)
+
+    @property
+    def is_tunable(self) -> bool:
+        return self.high_index_material.is_tunable or self.low_index_material.is_tunable
+
+    def film_options(self, is_high: bool) -> dict:
+        """Extra ``Layer`` keyword arguments for a high (or low) index film."""
+        material = self.high_index_material if is_high else self.low_index_material
+        if not material.is_tunable:
+            return {}
+        return dict(
+            refractive_index=self.high_seed_index if is_high else self.low_seed_index,
+            vary_n=True,
+            n_bounds=self.high_index_bounds if is_high else self.low_index_bounds,
+            n_tolerance=self.index_tolerance,
+        )
+
+    def seed_index_at(self, is_high: bool, wavelength_nm: float) -> float:
+        """Real index of the seed film at ``wavelength_nm``."""
+        material = self.high_index_material if is_high else self.low_index_material
+        seed_index = self.high_seed_index if is_high else self.low_seed_index
+        layer_options = {"refractive_index": seed_index} if material.is_tunable else {}
+        return float(Layer(material=material, thickness=1.0, **layer_options)
+                     .index_at(wavelength_nm).real)
+
+    def validate(self) -> None:
+        """Check tunable seeds and bounds against the measured recipe range."""
+        for is_high, label in ((True, "high"), (False, "low")):
+            material = self.high_index_material if is_high else self.low_index_material
+            if not material.is_tunable:
+                continue
+            seed_index = self.high_seed_index if is_high else self.low_seed_index
+            index_bounds = self.high_index_bounds if is_high else self.low_index_bounds
+            if seed_index is None or index_bounds is None:
+                raise ValueError(f"{self.name}: tunable {label}-index film {material.name} "
+                                 "needs a seed index and index bounds")
+            recipe_low, recipe_high = material.n_range
+            lower_bound, upper_bound = index_bounds
+            if not recipe_low <= lower_bound < upper_bound <= recipe_high:
+                raise ValueError(
+                    f"{self.name}: {label}-index bounds {index_bounds} must lie inside the "
+                    f"measured recipe range of {material.name} "
+                    f"({recipe_low:.4f}–{recipe_high:.4f})")
+            if not lower_bound <= seed_index <= upper_bound:
+                raise ValueError(f"{self.name}: {label}-index seed {seed_index} is outside "
+                                 f"its bounds {index_bounds}")
+
+    def describe(self) -> dict:
+        """JSON-ready summary of the configuration."""
+        return {
+            "config": self.name,
+            "tunable": self.is_tunable,
+            "high_index_material_path": self.high_index_material_path,
+            "low_index_material_path": self.low_index_material_path,
+            "high_seed_index": self.high_seed_index,
+            "low_seed_index": self.low_seed_index,
+            "high_index_bounds": (list(self.high_index_bounds)
+                                  if self.high_index_bounds else None),
+            "low_index_bounds": (list(self.low_index_bounds)
+                                 if self.low_index_bounds else None),
+            "index_tolerance": self.index_tolerance,
+        }
+
+
+# Fixed-dispersion Balzers films: thickness is the only design variable, and
+# the index is not perturbed by the robust polish or the Monte Carlo.
+BALZERS = CoatingMaterials(
+    name="balzers",
+    high_index_material_path="balzers.Nb2O5",
+    low_index_material_path="balzers.SiO2",     # or "balzers.Al2O3"
+)
+
+# Tunable PLD films (LAM recipes): each film's index is a design variable.
+# - TiO2's index is its value at 550 nm. Measured recipes: 1.761, 2.395, 2.527,
+#   2.580. Above 2.527 the interpolation picks up the absorbing 2.580 recipe
+#   (k ≈ 0.03 at 448 nm already at n = 2.54), so the upper bound keeps ~5σ of
+#   index tolerance below it; below 2.40 there is no measured recipe.
+# - Al2O3's index is its value at 600 nm (not 550). Recipes span 1.4714–1.6746.
+PLD = CoatingMaterials(
+    name="pld",
+    high_index_material_path="pld.TiO2",
+    low_index_material_path="pld.Al2O3",
+    high_seed_index=2.45,
+    low_seed_index=1.50,
+    high_index_bounds=(2.40, 2.50),
+    low_index_bounds=(1.48, 1.66),
+    index_tolerance=0.005,
+)
+
+COATING_MATERIALS = BALZERS         # ← switch to PLD for the tunable stack
 
 # The targets are weak (~2%) partial mirrors, so the seed must start in a
 # low-reflectance basin. A QWOT H/L stack is a high reflector (seed Rs up to
 # ~98%) and L-BFGS gets trapped near it (merit ~1e-2). Instead, seed the high-
 # index films thin (at the lower bound) and the low-index spacers at QWOT
 # computed from the low-index material's real index.
-SEED_THICKNESS_HIGH_NM = 20.0
+SEED_THICKNESS_HIGH_NM = THICKNESS_BOUNDS_NM[0]
 # Manufacturing thickness (height) tolerance is a hard ±1% of each film's
 # nominal thickness. Atlas expresses tolerances as Gaussian 1σ values, so its
 # robust optimizer uses one third of that layer-specific hard limit.
 THICKNESS_TOLERANCE_PLUS_MINUS_FRACTION = 0.01
 ATLAS_TOLERANCE_SIGMA_DIVISOR = 3.0
-# Index 1σ — only applies to tunable-index films. The Balzers/MoveOn films are
-# fixed-dispersion, so neither the robust optimizer nor the Monte Carlo
-# perturbs their index (index error is not modeled for them).
-N_TOLERANCE = 0.005
+# The index 1σ lives on COATING_MATERIALS.index_tolerance — it only applies to
+# tunable-index films. Fixed-dispersion films (Balzers/MoveOn) are not perturbed
+# in index by the robust optimizer or the Monte Carlo.
 # Robust polish samples. The ±1% thickness tolerance moves the merit by only
 # ~1% (2026-11-15 run: polish ended ~1% above the nominal basin merit on every
 # mirror), so 16 samples suffice; the Monte Carlo below checks robustness.
@@ -172,7 +307,13 @@ DISPLAY_STEP_NM = 3                 # …sampled every this many nm
 DISPLAY_RP_WEIGHT = 0.3
 SUPPRESSION_REGIONS = [
     dict(name="suppress 10-36°", angles_deg=(10.0, 36.0), num_angles=14),
-    dict(name="suppress 60-75°", angles_deg=(60.0, 75.0), num_angles=16),
+]
+# Regions that are measured in the angular report (and its ghost product) but
+# NOT optimized. The ghost's first reflection at ~66–73° is left free so the
+# films can concentrate on the last (10–36°) reflection; move this entry back
+# into SUPPRESSION_REGIONS to suppress it again.
+MONITORED_REGIONS = [
+    dict(name="monitor 60-75°", angles_deg=(60.0, 75.0), num_angles=16),
 ]
 SUPPRESSION_NUM_WAVELENGTHS = 40
 SUPPRESSION_AGGREGATE = "soft_max"  # a ghost is as visible as its worst angle
@@ -394,17 +535,21 @@ def _atlas_thickness_sigma_nm(thickness_nm: float) -> float:
             / ATLAS_TOLERANCE_SIGMA_DIVISOR)
 
 
-def _seed_layers_2_materials(material_1, material_2, thickness_1, thickness_2, glass=GLASS) -> list:
+def _seed_layers(materials: CoatingMaterials, thickness_high, thickness_low,
+                 glass=GLASS) -> list:
+    """Alternating high/low seed films of ``materials`` embedded in ``glass``."""
     layers = [Layer(material=glass)]
-    for i in range(NUM_SEED_FILMS):
-        is_1 = i % 2 == 0
-        thickness = thickness_1 if is_1 else thickness_2
+    for film_index in range(NUM_SEED_FILMS):
+        is_high = film_index % 2 == 0
+        thickness = thickness_high if is_high else thickness_low
         layers.append(Layer(
-            material=material_1 if is_1 else material_2,
+            material=(materials.high_index_material if is_high
+                      else materials.low_index_material),
             thickness=thickness,
             thickness_bounds=THICKNESS_BOUNDS_NM,
             thickness_tolerance=_atlas_thickness_sigma_nm(thickness),
             vary_thickness=True,
+            **materials.film_options(is_high),
         ))
     layers.append(Layer(material=glass))
 
@@ -617,9 +762,9 @@ def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
     3. robust L-BFGS polish of the final multi-target merit under the ±1%
        thickness tolerance.
     """
-    layers = _seed_layers_2_materials(
-        material_1=HIGH_INDEX_MATERIAL, material_2=LOW_INDEX_MATERIAL,
-        thickness_1=seed_thickness_high, thickness_2=seed_thickness_low, glass=glass)
+    layers = _seed_layers(
+        COATING_MATERIALS, thickness_high=seed_thickness_high,
+        thickness_low=seed_thickness_low, glass=glass)
     stages = ([(0.0, BH_MAX_ITERATIONS, BH_STEPSIZE, "display only")]
               + [(weight, RAMP_HOPS, RAMP_STEPSIZE, f"ramp {weight:g}")
                  for weight in SUPPRESSION_WEIGHT_RAMP]
@@ -730,8 +875,9 @@ def angular_report(result, aoi_range, bands) -> dict:
     ``display`` — projector-weighted Rs over the FOV and per LED color, Rp and
     unpolarized R at the display angles; ``regions`` — worst / mean
     reflectance in each suppression region and where the worst sits;
-    ``ghost_product`` — product of the regions' worst (and mean) unpolarized R,
-    which is how a two-reflection TIR ghost scales; ``unconstrained_low`` —
+    ``ghost_product`` — product of the worst (and mean) unpolarized R of all
+    measured regions (suppressed + monitored), which is how a two-reflection
+    TIR ghost scales; ``unconstrained_low`` —
     reflectance below the first suppression region, which no target covers.
     """
     stack = Stack(layers=result.layers)
@@ -760,7 +906,7 @@ def angular_report(result, aoi_range, bands) -> dict:
             rp_mean=float(maps["p"][in_band][:, display].mean()))
 
     regions = {}
-    for region in SUPPRESSION_REGIONS:
+    for region in SUPPRESSION_REGIONS + MONITORED_REGIONS:
         mask = _angle_mask(*region["angles_deg"])
         unpolarized = maps["unpolarized"][:, mask]
         worst_wl, worst_angle = np.unravel_index(unpolarized.argmax(), unpolarized.shape)
@@ -772,7 +918,8 @@ def angular_report(result, aoi_range, bands) -> dict:
             worst_at_deg=float(ANGULAR_ANGLES_DEG[mask][worst_angle]),
             worst_s=float(maps["s"][:, mask].max()),
             worst_p=float(maps["p"][:, mask].max()),
-            fraction_above_3pct=float(np.mean(unpolarized > 0.03)))
+            fraction_above_3pct=float(np.mean(unpolarized > 0.03)),
+            optimized=region in SUPPRESSION_REGIONS)
     low_edge = min(region["angles_deg"][0] for region in SUPPRESSION_REGIONS)
     below = low_edge > ANGULAR_ANGLES_DEG
     metrics = dict(
@@ -803,7 +950,7 @@ def _print_angular_summary(metrics) -> None:
           + f"), Rp max {100 * display['rp_max']:.2f}%, "
             f"unpolarized {100 * display['unpolarized_mean']:.2f}%")
     for name, values in metrics["regions"].items():
-        print(f"             {name}: worst {100 * values['worst_unpolarized']:.2f}% "
+        print(f"             {name}{'' if values.get('optimized', True) else ' (not optimized)'}: worst {100 * values['worst_unpolarized']:.2f}% "
               f"@ {values['worst_at_nm']:.0f} nm/{values['worst_at_deg']:.0f}°, "
               f"mean {100 * values['mean_unpolarized']:.2f}% "
               f"(Rs {100 * values['worst_s']:.2f}%, Rp {100 * values['worst_p']:.2f}%)")
@@ -933,6 +1080,12 @@ def save_mirror_plot_html(result, angular, aoi_range, path: Path,
                              line=dict(color="#52514e", width=1, dash="dot"),
                              annotation_text="suppress" if row == 3 else None,
                              annotation_position="top left")
+        for region in MONITORED_REGIONS:
+            figure.add_vrect(x0=region["angles_deg"][0], x1=region["angles_deg"][1],
+                             row=row, col=1, fillcolor="rgba(0,0,0,0)",
+                             line=dict(color="#52514e", width=1, dash="dot"),
+                             annotation_text="monitor (not optimized)" if row == 3 else None,
+                             annotation_position="top left")
 
     metrics = angular["metrics"]
     angular_text = "<br>".join(
@@ -1057,7 +1210,7 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
         # Atlas's refractive-index 1σ tolerance. Clipping avoids norm.ppf(0/1).
         index_unit = np.clip(
             unit_samples[:, num_thicknesses:], 1e-12, 1.0 - 1e-12)
-        index_error = norm.ppf(index_unit) * N_TOLERANCE
+        index_error = norm.ppf(index_unit) * COATING_MATERIALS.index_tolerance
         index_samples = base_indices[None, :] + index_error
     else:
         index_samples = np.empty((TOLERANCE_VALIDATION_SAMPLES, 0))
@@ -1120,7 +1273,8 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
             100.0 * THICKNESS_TOLERANCE_PLUS_MINUS_FRACTION),
         "per_layer_thickness_plus_minus_nm": thickness_limits_nm.tolist(),
         "index_error_distribution": "Gaussian",
-        "index_sigma": N_TOLERANCE,
+        "index_sigma": (COATING_MATERIALS.index_tolerance
+                        if COATING_MATERIALS.is_tunable else None),
         "max_rs_error_limit": TOLERANCE_MAX_RS_ERROR,
         "yield_fraction": float(np.mean(
             sample_max_error <= TOLERANCE_MAX_RS_ERROR)),
@@ -1234,10 +1388,11 @@ def main():
     aoi_min, aoi_max, aoi_on_axis, fov_ray_angles = incidence_angle_range(
         mirror_normal, num_mirrors, glass_index)
     aoi_design = 0.5 * (aoi_min + aoi_max)
-    high_index = float(Layer(material=HIGH_INDEX_MATERIAL, thickness=1.0)
-                       .index_at(REFERENCE_WAVELENGTH_NM).real)
-    low_index = float(Layer(material=LOW_INDEX_MATERIAL, thickness=1.0)
-                      .index_at(REFERENCE_WAVELENGTH_NM).real)
+    COATING_MATERIALS.validate()
+    # Tunable films are evaluated at their seed index (not Atlas's mid-range
+    # default), so the low-index QWOT seed matches the films actually seeded.
+    high_index = COATING_MATERIALS.seed_index_at(True, REFERENCE_WAVELENGTH_NM)
+    low_index = COATING_MATERIALS.seed_index_at(False, REFERENCE_WAVELENGTH_NM)
     seed_thickness_high = SEED_THICKNESS_HIGH_NM
     seed_thickness_low = _qwot_thickness_nm(
         REFERENCE_WAVELENGTH_NM, low_index, glass_index, aoi_design)
@@ -1260,7 +1415,9 @@ def main():
     print(f"  Atlas design angles ({NUM_ANGLES} samples, deg): "
           + ", ".join(f"{a:.2f}" for a in angle_grid))
     print(f"seed stack    : {NUM_SEED_FILMS} films ({NUM_SEED_FILMS // 2} H/L pairs), "
-          f"{HIGH_INDEX_MATERIAL.name}/{LOW_INDEX_MATERIAL.name}, "
+          f"{COATING_MATERIALS.high_index_material.name}/"
+          f"{COATING_MATERIALS.low_index_material.name} ('{COATING_MATERIALS.name}'"
+          f"{', tunable index' if COATING_MATERIALS.is_tunable else ''}), "
           f"thin H={seed_thickness_high:.0f}nm, "
           f"L=QWOT@{aoi_design:.0f}° {seed_thickness_low:.0f}nm")
     print(f"display λ     : {DISPLAY_WAVELENGTHS} — "
@@ -1271,6 +1428,9 @@ def main():
     print("suppression   : " + ", ".join(
         f"{region['angles_deg'][0]:.0f}–{region['angles_deg'][1]:.0f}°"
         for region in SUPPRESSION_REGIONS)
+          + (" (monitored only: " + ", ".join(
+              f"{region['angles_deg'][0]:.0f}–{region['angles_deg'][1]:.0f}°"
+              for region in MONITORED_REGIONS) + ")" if MONITORED_REGIONS else "")
           + f", unpolarized, {band[0]:.0f}–{band[1]:.0f} nm, weight {SUPPRESSION_WEIGHT:g} "
             f"(ramp {', '.join(f'{w:g}' for w in SUPPRESSION_WEIGHT_RAMP)})")
     print(f"budget/mirror : basin_hopping {BH_MAX_ITERATIONS}×{BH_LOCAL_MAXITER} display-only"
@@ -1376,6 +1536,10 @@ def main():
                                  num_wavelengths=SUPPRESSION_NUM_WAVELENGTHS,
                                  goal="at_most 0", aggregate=SUPPRESSION_AGGREGATE)
                             for region in SUPPRESSION_REGIONS],
+                "monitored_regions": [dict(name=region["name"],
+                                           angles_deg=list(region["angles_deg"]),
+                                           optimized=False)
+                                      for region in MONITORED_REGIONS],
                 "weight": SUPPRESSION_WEIGHT,
                 "weight_ramp": list(SUPPRESSION_WEIGHT_RAMP),
                 "ramp_hops": RAMP_HOPS,
@@ -1389,10 +1553,11 @@ def main():
             },
             "materials": {
                 "medium_substrate": glass.name,
-                "high_index": HIGH_INDEX_MATERIAL.name,
+                "high_index": COATING_MATERIALS.high_index_material.name,
                 "high_n_at_reference": high_index,
-                "low_index": LOW_INDEX_MATERIAL.name,
+                "low_index": COATING_MATERIALS.low_index_material.name,
                 "low_n_at_reference": low_index,
+                **COATING_MATERIALS.describe(),
             },
             "seed": {
                 "num_films": NUM_SEED_FILMS,
@@ -1409,7 +1574,8 @@ def main():
                     100.0 * THICKNESS_TOLERANCE_PLUS_MINUS_FRACTION),
                 "atlas_sigma_definition": (
                     "one third of 1% of each nominal film thickness"),
-                "n_sigma": N_TOLERANCE,
+                "n_sigma": (COATING_MATERIALS.index_tolerance
+                            if COATING_MATERIALS.is_tunable else None),
                 "robust_optimization_samples": ROBUST_OPTIMIZATION_SAMPLES,
                 "validation_samples": TOLERANCE_VALIDATION_SAMPLES,
                 "validation_sampling": "scrambled Sobol",
@@ -1431,7 +1597,7 @@ def main():
     design_path.write_text(json.dumps(design, indent=2, default=float))
 
     print(f"\n── Done ({elapsed:.0f}s) ──")
-    region_names = [region["name"] for region in SUPPRESSION_REGIONS]
+    region_names = [region["name"] for region in SUPPRESSION_REGIONS + MONITORED_REGIONS]
     print(f"{'mirror':>6}  {'films':>5}  {'merit':>11}  {'target R':>12}  "
           f"{'display Rs':>13}  {'Rp max':>6}  "
           + "  ".join(f"{name + ' worst':>21}" for name in region_names)
