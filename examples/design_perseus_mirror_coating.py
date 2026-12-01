@@ -247,7 +247,8 @@ PLD = CoatingMaterials(
     index_tolerance=0.005,
 )
 
-COATING_MATERIALS = BALZERS         # ← switch to PLD for the tunable stack
+#COATING_MATERIALS = BALZERS         # ← switch to PLD for the tunable stack
+COATING_MATERIALS = PLD
 
 # The targets are weak (~2%) partial mirrors, so the seed must start in a
 # low-reflectance basin. A QWOT H/L stack is a high reflector (seed Rs up to
@@ -266,7 +267,7 @@ ATLAS_TOLERANCE_SIGMA_DIVISOR = 3.0
 # Robust polish samples. The ±1% thickness tolerance moves the merit by only
 # ~1% (2026-11-15 run: polish ended ~1% above the nominal basin merit on every
 # mirror), so 16 samples suffice; the Monte Carlo below checks robustness.
-ROBUST_OPTIMIZATION_SAMPLES = 16
+ROBUST_OPTIMIZATION_SAMPLES = 32
 TOLERANCE_VALIDATION_SAMPLES = 1024
 TOLERANCE_VALIDATION_BATCH_SIZE = 64
 TOLERANCE_MAX_RS_ERROR = 0.01
