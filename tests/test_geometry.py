@@ -216,12 +216,13 @@ def test_perseus_ar_coating_is_on_all_chassis_faces_and_survives_transforms():
 
 
 def test_perseus_visualizer_reuses_the_canonical_geometry():
+    from apollo14.coating_materials import schott_n_basf2
     from apollo14.perseus import build_perseus_system
     from apollo14.units import nm
     from examples.visualize_perseus import build_routes, build_visual_system
 
     visual_system = build_visual_system()
-    reference_system = build_perseus_system()
+    reference_system = build_perseus_system(glass_material=schott_n_basf2)
 
     assert [element.name for element in visual_system.elements] == [
         element.name for element in reference_system.elements
@@ -299,8 +300,8 @@ def test_perseus_top_face_is_the_specified_distance_from_the_first_mirror():
     """PERSEUS_COMBINER_HEIGHT is derived so the chassis top (entry) face sits
     exactly PERSEUS_TOP_TO_FIRST_MIRROR from the nearest point of mirror 0."""
     import numpy as np
-    from atlas import Materials
 
+    from apollo14.coating_materials import schott_n_basf2
     from apollo14.geometry import compute_local_axes
     from apollo14.perseus import (
         PERSEUS_NUM_MIRRORS,
@@ -311,7 +312,7 @@ def test_perseus_top_face_is_the_specified_distance_from_the_first_mirror():
 
     geometry = build_perseus_geometry(
         spacings=spacings_for_count(PERSEUS_NUM_MIRRORS),
-        glass_material=Materials.schott.BASF2)
+        glass_material=schott_n_basf2)
     chassis_center = np.mean(
         [np.asarray(face.position) for face in geometry.chassis.faces], axis=0)
     top_face = geometry.chassis.get_face("back")

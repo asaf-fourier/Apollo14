@@ -11,11 +11,13 @@ from apollo14.export.zemax.reporting.eyebox_overlap_report import (
     EyeboxOverlapReportSpec,
     write_configured_eyebox_overlap_report,
 )
+from apollo14.export.zemax.reporting.html_plotting import REPORT_LAYOUT_VERSION
 from apollo14.export.zemax.reporting.position_space_analysis import (
     PositionSpaceCube,
     SystemSpectrum,
     write_position_space_index,
 )
+from apollo14.export.zemax.reporting.position_space_common import DETECTOR_FLUX_UNIT
 from apollo14.eyebox_overlap import (
     BoundingQuad,
     DenseZoneSettings,
@@ -54,6 +56,9 @@ def test_calculate_eyebox_overlap_computes_field_and_overlap_polygons():
     )
 
     first, second = result.fields
+    np.testing.assert_allclose(first.mean_over_x, flux[0].mean(axis=1))
+    np.testing.assert_allclose(second.mean_over_x, flux[1].mean(axis=1))
+    assert result.as_dict()["detector"]["pixel_y_center_mm"] == y_centers.tolist()
     assert first.source_label == "left"
     assert first.fov_x_deg == -2.0
     assert first.polygon is not None
@@ -306,6 +311,11 @@ def test_report_writer_emits_offline_html_and_numeric_artifacts(tmp_path):
         "minimum_local_positive_pixel_fraction": 0.5,
         "minimum_local_flux_density_fraction_of_field_max": 0.1,
     }
+    assert payload["display"] == {
+        "selected_field_map_aggregation": "arithmetic_mean_of_display_rgb",
+        "selected_field_map_scale": "shared_detector_flux_color_scale",
+        "field_profile_unit": DETECTOR_FLUX_UNIT,
+    }
     assert payload["fields"][0]["dense_zone_pixel_count"] == 4
     assert payload["fields"][0]["bounding_polygon"]["vertex_count"] == 4
     assert payload["fields"][0]["bounding_polygon"]["side_lengths_mm"] == pytest.approx(
@@ -341,7 +351,7 @@ def test_report_writer_emits_offline_html_and_numeric_artifacts(tmp_path):
         },
     ]
     html = paths["html"].read_text()
-    assert 'data-apollo14-report-layout="horizontal-scale-units-v1"' in html
+    assert f'data-apollo14-report-layout="{REPORT_LAYOUT_VERSION}"' in html
     assert "__REPORT_DATA__" not in html
     assert html.count('viewBox="0 0 760 760"') == 1
     assert "Field bounding polygons, overlap polygon, and contained quad" in html
@@ -355,19 +365,29 @@ def test_report_writer_emits_offline_html_and_numeric_artifacts(tmp_path):
         for element_id in (
             "clearFields",
             "selectFields",
+            "selectZeroFov",
+            "showOnlySelected",
             "showFieldPoints",
             "overlapVertices",
             "overlapSides",
         )
     )
-    assert "addFieldPointImages" in html
+    assert "addAverageFieldMap" in html
+    assert "const averageWeight = 1 / fields.length" in html
+    assert "mix-blend-mode:plus-lighter" in html
     assert "const unitScale = Math.min" in html
     assert "sideLabel.textContent = `${format(polygon.side_lengths_mm[index])} mm`" in html
     assert "coordinates.textContent = `(${format(x)}, ${format(y)})`" in html
     assert "const displayOrder = ['Top', 'Bottom', 'Left', 'Right']" in html
     assert "'font-size':18" in html
     assert "<h2>Method</h2>" not in html
-    assert "sparse dots can appear outside the density-trimmed polygons" in html
+    assert "the first <code>p</code> means plus" in html
+    assert "a later <code>p</code> is the decimal point" in html
+    assert "fov_p0p25_m0p5" in html
+    assert "keeps at most one field active" in html
+    assert ">Zero</button>" in html
+    assert "replaceVisibleFields([ZERO_FOV_FIELD.field_index])" in html
+    assert "arithmetic mean of the selected PNG colors" in html
     csv_lines = paths["contained_overlap_quad_csv"].read_text().splitlines()
     assert csv_lines[0] == "vertex,x_mm,y_mm,outgoing_side,side_length_mm"
     assert len(csv_lines) == 5

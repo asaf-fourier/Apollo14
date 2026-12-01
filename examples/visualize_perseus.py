@@ -34,6 +34,8 @@ import json
 import sys
 from pathlib import Path
 
+# Atlas configures XLA_FLAGS during import, so it must precede JAX.
+import atlas  # noqa: F401
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -138,12 +140,45 @@ def design_to_show() -> tuple[CombinerParams, str]:
 
 # ── Tracing ──────────────────────────────────────────────────────────────────
 
+def build_visual_system(
+    params: CombinerParams | None = None,
+    *,
+    include_aperture: bool = True,
+):
+    """Build the optimizer's current system for visualization.
+
+    ``params`` defaults to the optimizer's warm start. Omitting the aperture
+    is useful for route diagnostics; all other geometry still comes from the
+    optimizer's canonical system builder.
+    """
+    if params is None:
+        params = optimizer._build_initial_params()
+    system = optimizer.build_system(params)
+    if include_aperture:
+        return system
+    return dataclasses.replace(
+        system,
+        elements=[
+            element
+            for element in system.elements
+            if not isinstance(element, RectangularAperture)
+        ],
+    )
+
+
 def build_routes(system, wavelength) -> list:
-    """The optimizer's routes: main transmitted path + one branch per mirror."""
+    """Build the main route and one reflected branch per mirror."""
+    num_mirrors = sum(
+        isinstance(element, PartialMirror) for element in system.elements
+    )
+    include_aperture = any(
+        isinstance(element, RectangularAperture) for element in system.elements
+    )
     main_route = prepare_route(combiner_main_path(system), wavelength)
     branch_routes = [prepare_route(route, wavelength)
                      for route in build_combiner_branch_routes(
-                         system, num_mirrors=optimizer.NUM_MIRRORS)]
+                         system, num_mirrors=num_mirrors,
+                         include_aperture=include_aperture)]
     return [main_route, *branch_routes]
 
 
@@ -221,7 +256,7 @@ def angle_arc_traces(apex, dir_a, dir_b, *, radius=1.3 * mm,
 
 def main():
     params, design_description = design_to_show()
-    system = optimizer.build_system(params)
+    system = build_visual_system(params)
     chassis = next(element for element in system.elements if isinstance(element, GlassBlock))
     aperture = next((element for element in system.elements
                      if isinstance(element, RectangularAperture)), None)

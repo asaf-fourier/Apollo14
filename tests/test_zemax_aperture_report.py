@@ -1,16 +1,14 @@
 """Tests for the Zemax-side aperture tolerance report."""
 
 import csv
+import importlib
 import json
 import sys
 import types
 
 import pytest
 
-import apollo14.export.zemax.reporting.position_space_analysis as position_space_analysis
-import apollo14.export.zemax.reporting.zemax_aperture_report as zemax_aperture_report
-import apollo14.export.zemax.reporting.zemax_coating_report as zemax_coating_report
-import apollo14.export.zemax.reporting.zemax_pupil_report as zemax_pupil_report
+from apollo14.export.zemax.bundle import PORTABLE_REPORT_MODULES
 from apollo14.export.zemax.reporting.position_space_analysis import (
     PositionSpaceCube,
     SystemSpectrum,
@@ -246,10 +244,10 @@ def test_generated_sweep_changes_and_restores_only_vertical_aperture_fields(monk
     monkeypatch.setitem(sys.modules, "clr", types.ModuleType("clr"))
     fake_builder = generated_builder_module()
     monkeypatch.setitem(sys.modules, "build_zemax_model", fake_builder)
-    monkeypatch.setitem(sys.modules, "position_space_analysis", position_space_analysis)
-    monkeypatch.setitem(sys.modules, "zemax_pupil_report", zemax_pupil_report)
-    monkeypatch.setitem(sys.modules, "zemax_aperture_report", zemax_aperture_report)
-    monkeypatch.setitem(sys.modules, "zemax_coating_report", zemax_coating_report)
+    for filename in PORTABLE_REPORT_MODULES:
+        name = filename.removesuffix(".py")
+        module = importlib.import_module(f"apollo14.export.zemax.reporting.{name}")
+        monkeypatch.setitem(sys.modules, name, module)
 
     namespace = {"__name__": "generated_sweep_test", "__file__": "/tmp/run_fov_sweep.py"}
     exec(sweep_script_text(), namespace)

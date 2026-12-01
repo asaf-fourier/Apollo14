@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-try:
+if __package__:  # Imported as part of Apollo14.
     from .eyebox_overlap_core import (
         DEFAULT_DENSE_ZONE_SETTINGS,
         DenseZoneSettings,
@@ -22,8 +22,9 @@ try:
     )
     from .eyebox_overlap_report_template import HTML_TEMPLATE
     from .html_plotting import REPORT_LAYOUT_VERSION
-    from .position_space_common import _pixel_centers, _slug
-except ImportError:  # Standalone copies in a generated Zemax bundle.
+    from .position_space_common import DETECTOR_FLUX_UNIT, _pixel_centers, _slug
+    from .report_interactions import json_for_script, with_report_interactions
+else:  # Imported from the flat reporting directory in a generated bundle.
     from eyebox_overlap_core import (  # type: ignore[no-redef]
         DEFAULT_DENSE_ZONE_SETTINGS,
         DenseZoneSettings,
@@ -31,7 +32,15 @@ except ImportError:  # Standalone copies in a generated Zemax bundle.
     )
     from eyebox_overlap_report_template import HTML_TEMPLATE  # type: ignore[no-redef]
     from html_plotting import REPORT_LAYOUT_VERSION  # type: ignore[no-redef]
-    from position_space_common import _pixel_centers, _slug  # type: ignore[no-redef]
+    from position_space_common import (  # type: ignore[no-redef]
+        DETECTOR_FLUX_UNIT,
+        _pixel_centers,
+        _slug,
+    )
+    from report_interactions import (  # type: ignore[no-redef]
+        json_for_script,
+        with_report_interactions,
+    )
 
 
 DEFAULT_REPORT_NAME = "eyebox_field_overlap"
@@ -222,6 +231,11 @@ def write_eyebox_overlap_report(
     payload = result.as_dict()
     if title is not None:
         payload["title"] = str(title)
+    payload["display"] = {
+        "selected_field_map_aggregation": "arithmetic_mean_of_display_rgb",
+        "selected_field_map_scale": "shared_detector_flux_color_scale",
+        "field_profile_unit": DETECTOR_FLUX_UNIT,
+    }
     files = {
         "html": html_path.name,
         "json": json_path.name,
@@ -352,9 +366,11 @@ def _write_contained_overlap_quad_csv(path, quad):
 
 
 def _render_html(payload):
-    serialized = json.dumps(payload, separators=(",", ":"), allow_nan=False).replace("</", "<\\/")
-    return HTML_TEMPLATE.replace("__REPORT_LAYOUT_VERSION__", REPORT_LAYOUT_VERSION).replace(
-        "__REPORT_DATA__", serialized
+    serialized = json_for_script(payload)
+    return with_report_interactions(
+        HTML_TEMPLATE.replace("__REPORT_LAYOUT_VERSION__", REPORT_LAYOUT_VERSION).replace(
+            "__REPORT_DATA__", serialized
+        )
     )
 
 

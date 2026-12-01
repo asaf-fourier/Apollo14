@@ -15,9 +15,9 @@ import math
 import re
 from pathlib import Path
 
-try:
+if __package__:  # Imported as part of Apollo14.
     from .html_plotting import REPORT_LAYOUT_VERSION
-except ImportError:  # Standalone copy in a generated Zemax bundle.
+else:  # Imported from the flat reporting directory in a generated bundle.
     from html_plotting import REPORT_LAYOUT_VERSION  # type: ignore[no-redef]
 
 

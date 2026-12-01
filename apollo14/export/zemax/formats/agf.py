@@ -67,6 +67,41 @@ def _sellmeier_index(coefficients, wavelengths_um):
     return np.sqrt(index_squared)
 
 
+def _tabulated_index_samples(material) -> tuple[np.ndarray, np.ndarray]:
+    """Return source wavelengths in µm and real refractive-index samples.
+
+    Current Atlas ``TabulatedMaterial`` objects store their wavelength grid in
+    metres and evaluate indices through ``compute_nk``. Older Atlas versions
+    exposed Apollo14-unit ``wavelengths`` and ``n_values`` attributes instead.
+    """
+    legacy_wavelengths = getattr(material, "wavelengths", None)
+    legacy_indices = getattr(material, "n_values", None)
+    if legacy_wavelengths is not None and legacy_indices is not None:
+        wavelengths_um = np.asarray(legacy_wavelengths, dtype=float) / (1000.0 * nm)
+        return wavelengths_um, np.asarray(legacy_indices, dtype=float)
+
+    wavelengths_m = getattr(material, "_wl_m", None)
+    if wavelengths_m is None:
+        wavelength_range_m = material.wavelength_range_m
+        if wavelength_range_m is None:
+            raise TypeError(
+                f"Material {material.name!r} has no tabulated wavelength grid to fit."
+            )
+        wavelengths_m = np.linspace(*wavelength_range_m, 256)
+    wavelengths_m = np.asarray(wavelengths_m, dtype=float)
+    measured_index = np.real(
+        np.asarray(material.compute_nk(wavelengths_m), dtype=complex)
+    )
+    return wavelengths_m * 1e6, measured_index
+
+
+def _material_index(material, wavelength_nm: float) -> float:
+    """Evaluate one real refractive index across Atlas material APIs."""
+    if hasattr(material, "compute_nk"):
+        return float(np.real(np.asarray(material.compute_nk(wavelength_nm * 1e-9))))
+    return float(material.n(wavelength_nm * nm))
+
+
 def fit_sellmeier(material) -> GlassFit:
     """Fit Apollo14's tabulated ``n(λ)`` for ``material`` to Sellmeier 1.
 
@@ -80,8 +115,7 @@ def fit_sellmeier(material) -> GlassFit:
     poles themselves are only weakly determined by 400–800 nm data; the fit is
     trustworthy inside the ``LD`` range it declares and nowhere else.
     """
-    wavelengths_um = np.asarray(material.wavelengths, dtype=float) / (1000.0 * nm)
-    measured_index = np.asarray(material.n_values, dtype=float)
+    wavelengths_um, measured_index = _tabulated_index_samples(material)
     target = measured_index ** 2 - 1.0
     squared = wavelengths_um ** 2
 
@@ -115,9 +149,9 @@ def fit_sellmeier(material) -> GlassFit:
                     float(amplitudes[1]), float(poles[1]),
                     float(amplitudes[2]), float(poles[2]))
 
-    index_d = float(material.n(D_LINE_NM * nm))
-    index_f = float(material.n(F_LINE_NM * nm))
-    index_c = float(material.n(C_LINE_NM * nm))
+    index_d = _material_index(material, D_LINE_NM)
+    index_f = _material_index(material, F_LINE_NM)
+    index_c = _material_index(material, C_LINE_NM)
     abbe_d = (index_d - 1.0) / (index_f - index_c)
 
     return GlassFit(

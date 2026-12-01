@@ -21,12 +21,19 @@ from pathlib import Path
 
 from apollo14.export.zemax.formats.agf import fit_sellmeier, format_glass_catalog
 from apollo14.export.zemax.formats.coating import format_coating_file
-from apollo14.export.zemax.prescription import build_prescription
+from apollo14.export.zemax.prescription import DEFAULT_DETECTOR_PIXELS, build_prescription
 from apollo14.export.zemax.reporting.eyebox_overlap_report import (
     normalize_eyebox_overlap_report,
 )
 from apollo14.export.zemax.reporting.html_plotting import REPORT_LAYOUT_VERSION
-from apollo14.export.zemax.reporting.position_space_analysis import detector_directory_name
+from apollo14.export.zemax.reporting.mirror_geometry import (
+    normalize_mirror_geometry_report,
+)
+from apollo14.export.zemax.reporting.position_space_analysis import (
+    derived_detector_entry,
+    detector_directory_name,
+    normalize_derived_detector_specs,
+)
 from apollo14.export.zemax.reporting.zemax_aperture_report import resolve_aperture_report
 from apollo14.export.zemax.reporting.zemax_coating_report import normalize_coating_report
 from apollo14.export.zemax.reporting.zemax_pupil_report import (
@@ -44,20 +51,34 @@ DEFAULT_GLASS_CATALOG = "APOLLO14"
 DEFAULT_COATING_FILE = "APOLLO14_COATINGS.DAT"
 GENERATED_SCRIPTS_DIRECTORY = Path("scripts")
 REPORT_SUPPORT_DIRECTORY = GENERATED_SCRIPTS_DIRECTORY / "reporting"
-# These standard-library modules are copied verbatim beside the generated
-# reporting runtime. Keep this dependency-first list aligned with their
-# standalone-import fallbacks.
+# These standard-library-only modules are copied verbatim into the generated
+# bundle. Grouping the manifest by responsibility makes additions reviewable;
+# import order is irrelevant because the files are all present before the
+# generated runner starts.
 PORTABLE_REPORT_MODULES = (
+    # Shared position-space schema, storage, rendering, and navigation.
     "html_plotting.py",
+    "report_interactions.py",
+    "report_storage.py",
+    "report_maintenance.py",
     "position_space_common.py",
     "position_space_rendering.py",
     "position_space_core.py",
     "position_space_index.py",
     "position_space_native.py",
+    # Eyebox overlap geometry and presentation.
     "eyebox_overlap_geometry.py",
     "eyebox_overlap_core.py",
     "eyebox_overlap_report_template.py",
     "eyebox_overlap_report.py",
+    # Eyebox hit-angle and model-description reports.
+    "eyebox_hit_angles_template.py",
+    "zemax_eyebox_hit_angles.py",
+    "mirror_geometry.py",
+    "mirror_geometry_template.py",
+    "zemax_model_report_template.py",
+    "zemax_model_report.py",
+    # Public façade and the remaining derived reports.
     "position_space_analysis.py",
     "zemax_angular_response.py",
     "zemax_pupil_report.py",
@@ -89,13 +110,15 @@ def export_zemax_bundle(
     coating_names=None,
     face_coatings=None,
     glass_names=None,
-    detector_pixels=(140, 180),
+    detector_pixels=DEFAULT_DETECTOR_PIXELS,
     detector_pixels_by_name=None,
     extra_pupils=(),
+    derived_detectors=(),
     pupil_reports=(),
     aperture_report=None,
     coating_report=None,
     eyebox_overlap_report=None,
+    mirror_geometry_report=None,
     glass_catalog: str = DEFAULT_GLASS_CATALOG,
     coating_file: str = DEFAULT_COATING_FILE,
     notes: str = "",
@@ -110,7 +133,9 @@ def export_zemax_bundle(
 
     ``extra_pupils`` appends additional Detector Rectangles without mutating
     the caller's optical system. ``detector_pixels_by_name`` can set their
-    individual sampling shapes. ``pupil_reports`` accepts
+    individual sampling shapes. ``derived_detectors`` defines logical detector
+    regions resampled from a physical detector cube after the trace, avoiding
+    another overlapping OpticStudio object. ``pupil_reports`` accepts
     :class:`~apollo14.export.zemax.reporting.zemax_pupil_report.PupilReportSpec`
     instances (or
     equivalent mappings) whose detector geometry is validated before any
@@ -123,6 +148,8 @@ def export_zemax_bundle(
     same serialized input used to create the coating file.
     ``eyebox_overlap_report`` requests the numeric all-field overlap polygon
     and its maximum-area contained quad for one completed detector cube.
+    ``mirror_geometry_report`` captures the source dimensions for the
+    dimensioned mirror-stack tab in the portable model-description report.
 
     Returns the bundle directory.
     """
@@ -145,11 +172,16 @@ def export_zemax_bundle(
         glass_catalog,
         prescription_kwargs,
     )
+    prescription.document["system"]["glass_catalog_materials"] = sorted(
+        {resolved_glass_names[material.name] for material in glass_materials}
+    )
     _apply_detector_pixel_overrides(prescription, detector_pixels_by_name or {})
+    _attach_derived_detectors(prescription, derived_detectors)
     _attach_pupil_reports(prescription, pupil_reports)
     _attach_aperture_report(prescription, aperture_report)
     _attach_coating_report(prescription, coating_report, coating_file)
     _attach_eyebox_overlap_report(prescription, eyebox_overlap_report)
+    _attach_mirror_geometry_report(prescription, mirror_geometry_report)
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -245,12 +277,59 @@ def _apply_detector_pixel_overrides(prescription, detector_pixels_by_name):
         data["pixels_y"] = pixels_y
 
 
+def _attach_derived_detectors(prescription, specifications):
+    """Validate and persist logical detector regions derived after tracing."""
+    normalized = normalize_derived_detector_specs(specifications)
+    if not normalized:
+        return
+
+    physical = _detectors_by_label(prescription)
+    entries = dict(physical)
+    output_directories = {
+        detector_directory_name(entry).casefold(): label
+        for label, entry in physical.items()
+    }
+    for specification in normalized:
+        source_label = specification["source_detector_label"]
+        if source_label not in physical:
+            raise ValueError(
+                f"Derived detector {specification['detector_label']!r} references "
+                f"physical detector {source_label!r}, which is not exported.")
+        entry = derived_detector_entry(physical[source_label], specification)
+        label = specification["detector_label"]
+        if label in entries:
+            raise ValueError(f"Duplicate physical or derived detector label {label!r}.")
+        directory = detector_directory_name(entry)
+        directory_key = directory.casefold()
+        if directory_key in output_directories:
+            raise ValueError(
+                f"Detector labels {output_directories[directory_key]!r} and {label!r} "
+                f"map to the same output directory {directory!r}.")
+        entries[label] = entry
+        output_directories[directory_key] = label
+
+    prescription.document.setdefault("analyses", {})["derived_detectors"] = normalized
+
+
+def _analysis_detectors_by_label(prescription):
+    """Return physical and logical report detector entries by label."""
+    result = _detectors_by_label(prescription)
+    physical = dict(result)
+    specifications = prescription.document.get("analyses", {}).get(
+        "derived_detectors", [])
+    for specification in specifications:
+        source_label = specification["source_detector_label"]
+        entry = derived_detector_entry(physical[source_label], specification)
+        result[specification["detector_label"]] = entry
+    return result
+
+
 def _attach_pupil_reports(prescription, pupil_reports):
     """Validate and persist portable derived-report configurations."""
     normalized = normalize_pupil_report_specs(pupil_reports)
     if not normalized:
         return
-    detectors_by_label = _detectors_by_label(prescription)
+    detectors_by_label = _analysis_detectors_by_label(prescription)
     detector_labels = set(detectors_by_label)
     missing = sorted(
         {
@@ -268,6 +347,16 @@ def _attach_pupil_reports(prescription, pupil_reports):
     for spec in normalized:
         validate_pupil_report_geometry(detectors_by_label[spec["detector_label"]], spec)
     prescription.document.setdefault("analyses", {})["pupil_reports"] = normalized
+
+
+def _attach_mirror_geometry_report(prescription, specification):
+    """Validate and persist source dimensions for the model-report tab."""
+    normalized = normalize_mirror_geometry_report(specification)
+    if normalized is None:
+        return
+    prescription.document.setdefault("analyses", {})[
+        "mirror_geometry"
+    ] = normalized
 
 
 def _attach_coating_report(prescription, coating_report, coating_file):
@@ -300,7 +389,7 @@ def _attach_eyebox_overlap_report(prescription, specification):
         return
 
     detector_label = normalized["detector_label"]
-    if detector_label not in _detectors_by_label(prescription):
+    if detector_label not in _analysis_detectors_by_label(prescription):
         raise ValueError(
             "Eyebox overlap report references a detector label that is not exported: "
             f"{detector_label!r}."
@@ -572,11 +661,16 @@ def _readme_install(glass_catalog, coating_file):
             "",
             "    pip install pythonnet",
             "",
-            "Data files go in OpticStudio's own folders. The exact paths depend on the",
-            "install — File → Project Preferences → Folders lists them. Typically under",
-            "`{Documents}\\Zemax\\`:",
+            "The build installs the exact data files from this bundle into OpticStudio's",
+            "active data folders before creating the model:",
             "",
-            f"1. `{glass_catalog}.AGF` → the **Glass catalog** folder (`Glasscat`).",
+            f"1. `{glass_catalog}.AGF` is copied and byte-verified in the active",
+            "   **Glass catalog** folder (`Glasscat`) on every build. Set",
+            "   `APOLLO14_ZEMAX_GLASSCAT_DIR` only if that folder cannot be",
+            "   discovered from OpticStudio.",
+            "   If its contents changed, the builder removes the matching generated",
+            "   `.BGF` cache and restarts its standalone OpticStudio session before",
+            "   creating the model.",
             "2. The build script installs the coating file into the configured",
             "   Zemax Coatings folder automatically.",
             "3. The build script installs every freshly generated `.POB` file into the",
@@ -601,9 +695,9 @@ def _readme_install(glass_catalog, coating_file):
             "       python scripts/build_zemax_model.py prescription.json apollo14_combiner.zmx",
             "       python scripts/run_fov_sweep.py apollo14_combiner.zmx prescription.json out\\",
             "",
-            "`build_zemax_model.py` prints anything it could not set automatically. ZOS-API",
-            "property names move between releases, so treat that list as the manual to-do,",
-            "not as a failure.",
+            "`build_zemax_model.py` stops if the required glass catalog or any optical",
+            "object material cannot be installed and read back. It prints optional GUI",
+            "settings that could not be applied automatically for manual follow-up.",
         ]
     )
 
@@ -625,9 +719,15 @@ def _readme_position_space_analysis():
             "detector map therefore contains the combined polychromatic response.",
             "",
             "For every detector the runner records data type 0 from",
-            "NCE.GetDetectorData: flux landing in each detector pixel. The primary",
+            "ZOS-API detector data=0: flux landing in each detector pixel. The primary",
             "artifact is a dense array with axes [field, pixel_y, pixel_x]. The artifact",
             "has no separate wavelength axis or wavelength selector.",
+            "",
+            "A configured logical detector region adds no OpticStudio object and causes",
+            "no additional ray trace. After all physical pupil maps are complete, the",
+            "runner derives its cube from the physical detector by flux-conserving",
+            "fractional-pixel overlap. The derived cube records that source and method in",
+            "position_space.json. Only physical detector objects have native .DDR files.",
             "",
             "Each field is one exported source. Its source label, object number, intended",
             "direction, FOV x/y angles, and independent source power are recorded in the",
@@ -637,6 +737,9 @@ def _readme_position_space_analysis():
             "After the sweep, open out/position_space_index.html. Its fixed left menu",
             "stays visible while analysis reports and detector maps open in the large",
             "right pane, so switching results does not require browser Back or Forward.",
+            "The Zemax model description page in the same menu provides equal-scale 2D",
+            "projections, an interactive 3D drawing, and grouped numeric tables read from",
+            "the exact prescription and Polygon Object files used by the model builder.",
             "The adjacent position_space_index.json is the machine-readable index. For",
             "each detector there are four useful portable files:",
             "",
@@ -645,7 +748,23 @@ def _readme_position_space_analysis():
             "  normalization.",
             "- position_space_summary.csv — one total-flux row per field.",
             "- position_space.html — an offline graphical field selector backed by one",
-            "  PNG and raw CSV grid per field.",
+            "  PNG and gzip-compressed CSV grid per field.",
+            "",
+            "Storage policy is centralized in scripts/reporting/report_storage.py.",
+            "NPZ is the authoritative float64 data; CSV downloads keep their existing",
+            "decimal precision. read_csv_grid accepts both .csv and .csv.gz;",
+            "PositionSpaceCube.write(..., slice_compression=None) emits legacy CSV.",
+            "The local load_position_space loader accepts a detector directory or NPZ",
+            "and falls back to manifest-listed CSV slices only when the NPZ is absent.",
+            "",
+            "Storage commands run with Python alone, without OpticStudio or NumPy:",
+            "- python build_and_run.py --audit-storage: list sizes without changes.",
+            "- python build_and_run.py --compact: verify and compress large CSV/DDR files.",
+            "- python build_and_run.py --compact --keep-native: compact CSV only.",
+            "- python build_and_run.py --restore-native: restore native viewer files.",
+            "- python build_and_run.py --restore-native --field 1: restore one field.",
+            "Compaction updates HTML links and both standalone and embedded NPZ metadata.",
+            "It writes storage_audit.json and STORAGE.txt with before/after file maps.",
             "",
             "The PNGs use one detector-wide color scale, so their brightness is comparable",
             "across fields. Every detector-map HTML page shows a numeric color bar beside",
@@ -673,7 +792,11 @@ def _readme_native_macro_usage():
             "### Open a saved field in OpticStudio",
             "",
             "The sweep saves each just-traced Detector Rectangle state as native",
-            "OpticStudio .DDR data under `out/zemax_detector_data/`. It writes",
+            "OpticStudio .DDR data under `out/zemax_detector_data/`, compressed as .DDR.gz.",
+            "Run `python build_and_run.py --restore-native` before using the native viewer.",
+            "Restoration verifies the manifest SHA-256 and recreates identical .DDR bytes.",
+            "The compressed copies remain available; --compact removes restored duplicates.",
+            "The sweep writes",
             "`apollo14_view_position_space.zpl` beside `apollo14_combiner.zmx` and",
             "installs a copy in OpticStudio's configured ZPL folder for **Programming →",
             "Macro List**.",
@@ -690,7 +813,7 @@ def _readme_native_macro_usage():
             "| System wavelengths and weights | Polychromatic spectrum already combined in each saved `.DDR` state with source wavenumber 0. | Do not select a wavelength or change the Wavelength Data Editor. |",
             "",
             "For the chosen field the macro automatically loads the matching `.DDR` file",
-            "into every listed detector object, then opens Detector Viewer in **False",
+            "into every listed physical detector object, then opens Detector Viewer in **False",
             "Color** for the first detector. It does not trace rays, sum multiple fields,",
             "change source powers, change wavelengths, or change the user's global Detector",
             "Viewer defaults.",
@@ -765,14 +888,25 @@ def _readme_pupil_reports(prescription):
             "A configured angular-response page transposes the same Zemax cube: it fixes",
             "one eyebox position and plots response over FOV x and FOV y. It also writes",
             "one exact CSV grid per eye position and one long-form CSV for all samples.",
+            "For that detector, `out/reports/eyebox_hit_angles/index.html` reuses the",
+            "same completed cube to show continuous eyebox hit-intensity areas. Its",
+            "relative threshold starts at 50% and moves in exact 5% steps; no additional",
+            "OpticStudio trace is performed.",
             "Each heatmap has a numeric color bar with rounded tick values. Its units",
             "are written horizontally below the graph; the CDF has numeric ticks on",
             "both axes and a horizontal unit description.",
+            "Zero buttons select the exact zero coordinate, or the nearest available",
+            "sample. Axis captions identify coordinates and orientation below every",
+            "heatmap. Position-space bitmaps also have numbered X and Y axes in mm,",
+            "aligned to the detector edges. The graph beneath each heatmap averages",
+            "its numeric samples over X at every fixed Y coordinate and updates with the current selection.",
             "Each report keeps its HTML, JSON, and CSV files together under",
             "`out/reports/<report-name>/`.",
             "",
             "All response values come from OpticStudio",
-            "`NCE.GetDetectorData(..., data=0)` after the sweep. Each report integrates",
+            "ZOS-API detector data type 0 after the sweep. The runner uses the bulk",
+            "`GetAllDetectorDataSafe` call with a per-pixel compatibility fallback.",
+            "Each report integrates",
             "fractional detector-pixel overlap inside each physical eye window and",
             "divides by its area. Fractional edge pixels assume uniform flux within",
             "one detector pixel. FOV means are unweighted arithmetic means of the",

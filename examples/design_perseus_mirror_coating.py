@@ -63,9 +63,9 @@ from pathlib import Path
 
 # Import atlas BEFORE jax so its XLA multi-core flag takes effect (see
 # atlas/__init__.py). apollo14 (which imports jax) is imported after.
-from atlas import Layer, Materials, MultiTarget, OpticalDesigner, Target, example_output_dir
+from atlas import Layer, Materials, example_output_dir
 from atlas.core.stack import Stack
-from atlas.core.tmm import _precompute_fixed_nk_data, compute_rt_polarized
+from atlas.core.tmm import _precompute_fixed_nk_data
 from atlas.optimizers.lbfgs import LBFGSOptimizer
 import jax
 import jax.numpy as jnp
@@ -76,6 +76,13 @@ from plotly.subplots import make_subplots
 import scipy.optimize
 from scipy.stats import norm, qmc
 
+from apollo14.atlas_multitarget import (
+    MultiTarget,
+    OpticalDesigner,
+    Target,
+    compute_rt_polarized,
+)
+from apollo14.coating_materials import balzers_nb2o5, schott_n_basf2
 from apollo14.geometry import snell_refract
 from apollo14.materials import air, refractive_index
 from apollo14.perseus import (
@@ -109,8 +116,7 @@ NUM_SEED_FILMS = 11                 # 11 films hold the display fit AND the supp
 # NUM_SEED_FILMS = 15
 THICKNESS_BOUNDS_NM = (20.0, 200.0)
 # Fixed-dispersion films used by the active seed (see design_mirror).
-HIGH_INDEX_MATERIAL = Materials.balzers.Nb2O5
-# LOW_INDEX_MATERIAL = Materials.balzers.Al2O3
+HIGH_INDEX_MATERIAL = balzers_nb2o5
 LOW_INDEX_MATERIAL = Materials.balzers.SiO2
 
 # The targets are weak (~2%) partial mirrors, so the seed must start in a
@@ -209,7 +215,7 @@ SERIES_NAMES = {"s": "Rs", "p": "Rp", "unpolarized": "R unpolarized"}
 SAVE_PER_MIRROR_PLOTS = True
 OUTPUT_ROOT = "examples/reports"
 # GLASS = Materials.moveon.MR10
-GLASS = Materials.schott.BASF2
+GLASS = schott_n_basf2
 
 # ── Load the optimizer output ────────────────────────────────────────────────
 

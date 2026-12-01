@@ -27,6 +27,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+# Atlas configures XLA_FLAGS during import, so it must precede Apollo14 modules
+# that import JAX.
+import atlas
 import numpy as np
 
 from apollo14.elements.aperture import RectangularAperture
@@ -35,7 +38,9 @@ from apollo14.elements.partial_mirror import PartialMirror
 from apollo14.elements.pupil import RectangularPupil
 from apollo14.export import (
     ApertureSweepReportSpec,
+    DerivedDetectorSpec,
     EyeboxOverlapReportSpec,
+    MirrorGeometryReportSpec,
     PupilReportSpec,
     export_zemax_bundle,
 )
@@ -49,11 +54,20 @@ from apollo14.export.zemax.formats.coating import (
 )
 from apollo14.export.zemax.fov_grid import build_export_fov_samples
 from apollo14.export.zemax.prescription import SourceSpec
-from apollo14.materials import agc_m074, air
+from apollo14.materials import material_from_name
+from apollo14.perseus import (
+    PERSEUS_COMBINER_WIDTH,
+    PERSEUS_MIRROR_NORMAL_ANGLE,
+    PERSEUS_MIRROR_Y_SPACING,
+    PERSEUS_MIRROR_Z_EXTENT,
+    PERSEUS_NUM_MIRRORS,
+    PERSEUS_WAFER_ANGLE,
+    PERSEUS_WAFER_THICKNESS,
+)
 from apollo14.projector import Projector
 from apollo14.spectral import SpectralTable
 from apollo14.system import OpticalSystem
-from apollo14.units import nm
+from apollo14.units import deg, mm, nm
 
 # ── What to export ──────────────────────────────────────────────────────────
 # REPORT_DIR / COATING_DIR = None → auto-pick the newest run of each.
@@ -61,7 +75,17 @@ OPTIMIZE_RUNS_ROOT = Path("examples/reports/optimize_pupil_perseus")
 COATING_RUNS_ROOT = Path("examples/reports/design_perseus_mirror_coating")
 REPORT_DIR: Path | None = None
 COATING_DIR: Path | None = None
-DETECTOR_SCAN_SHAPE = (200, 200)
+
+# Sampling shared by the pupil, ambient detectors, and derived eyebox maps.
+# One pixel count sets both axes of every square detector scan.
+DETECTOR_SCAN_SHAPE = (400,) * 2
+# Sample integer multiples of this step around zero, expanding outward to cover
+# the saved full FOV on each axis. Counts and directions follow the same grid.
+FOV_SAMPLE_STEP_DEG = 2.0
+# Round the angular grid before generating directions so metadata, labels,
+# report ticks, and the actual Zemax trace use the same decimal coordinates.
+FOV_GRID_DECIMALS = 3
+
 EYE_PUPIL_WINDOW_CELLS = 3
 MIN_RELATIVE_INTENSITY = 1.0e-8
 MIN_ABSOLUTE_INTENSITY = 1.0e-8
@@ -75,41 +99,32 @@ MIRROR_FACE_COATING_MODES = {
     "back": BACK_FACE_COATING_MODE,
 }
 
-# FOV sampling for the exported sources. Apollo14 traces one direction at a
-# time, so this is also the number of Zemax sources and the number of traces the
-# sweep script runs — keep it coarser than the optimizer's own grid.
-NUM_FOV_X = 3
-NUM_FOV_Y = 3
-# The decimal FOV grid is established before source directions are generated,
-# so the actual Zemax trace uses clean coordinates such as 0.25° and 0.5°.
-FOV_GRID_DECIMALS = 3
-
 # Source ray budget for the OpticStudio validation sweep. This is much lower
 # than the optimizer's internal sampling because the sweep is for regression and
 # throughput checks, not for a final Monte Carlo estimate.
 SOURCE_ANALYSIS_RAYS = 20_000
 
-# Zemax-side aperture tolerance states. These values change only the exported
-# Boolean opening's local vertical axis. The full horizontal opening and its
-# horizontal center remain identical to the nominal optimized model.
-APERTURE_HEIGHT_DELTAS_MM = (0.0, 0.1)#(-0.1, 0.0, 0.1)
-APERTURE_VERTICAL_SHIFTS_MM = (0.0)#(-0.1, 0.0, 0.1)
+# Zemax-side aperture tolerance states. Keep both axes at their nominal center
+# for the dense FOV run. The aperture-report code remains available, but its
+# only state reuses the main sweep instead of launching additional ray traces.
+APERTURE_HEIGHT_DELTAS_MM = (0.0,)
+APERTURE_VERTICAL_SHIFTS_MM = (0.0,)
 
 # Trace wavelengths registered in the Zemax system — the R/G/B lines Apollo14
 # optimizes against.
 TRACE_WAVELENGTHS_NM = (460.0, 525.0, 630.0)
 
 OUTPUT_ROOT = Path("examples/reports/export_perseus_zemax")
+# Optimizer JSON keeps six significant figures. Coordinate differencing can
+# therefore accumulate about 1e-4 mm even when source geometry is unchanged.
+OPTIMIZER_GEOMETRY_TOLERANCE = 2.0e-4
 
 
 # ── Load the optimizer output ───────────────────────────────────────────────
 
-_MATERIALS_BY_NAME = {air.name: air, agc_m074.name: agc_m074}
-
-
 @dataclass(frozen=True)
 class OptimizerSnapshot:
-    """The exact system and source state persisted by the optimizer."""
+    """Saved geometry and source state with resolved material data."""
 
     system: OpticalSystem
     projector: Projector
@@ -127,6 +142,7 @@ class DetectorExportPlan:
     pupil: RectangularPupil
     eyebox: RectangularPupil
     ambient: tuple[RectangularPupil, ...]
+    derived: tuple[DerivedDetectorSpec, ...]
     reports: tuple[PupilReportSpec, ...]
     overlap_report: EyeboxOverlapReportSpec
     pixels_by_name: dict[str, tuple[int, int]]
@@ -134,7 +150,7 @@ class DetectorExportPlan:
     @property
     def extra_detectors(self) -> tuple[RectangularPupil, ...]:
         """Detectors appended to the saved optimizer system for export."""
-        return (self.eyebox, *self.ambient)
+        return self.ambient
 
 
 @dataclass(frozen=True)
@@ -162,6 +178,7 @@ class ZemaxExportPlan:
     aperture_report: ApertureSweepReportSpec
     coatings: CoatingExportPlan
     sources: tuple[SourceSpec, ...]
+    mirror_geometry_report: MirrorGeometryReportSpec
     chassis_origin: np.ndarray
     chassis_tilt_deg: float
 
@@ -200,13 +217,14 @@ def coating_source_report(coating_dir: Path) -> str:
     return str(design.get("source_report", "")).rstrip("/")
 
 
-def _material_named(name: str):
+def _material_named(name: str) -> atlas.Material:
     try:
-        return _MATERIALS_BY_NAME[name]
-    except KeyError as error:
+        return material_from_name(name)
+    except (AttributeError, FileNotFoundError, ValueError) as error:
         raise ValueError(
-            f"Optimizer report uses unknown material {name!r}; add it to "
-            "_MATERIALS_BY_NAME before exporting."
+            f"Optimizer report uses unknown or unavailable material {name!r}; "
+            "check the Atlas catalog or register its local data in "
+            "apollo14.coating_materials before exporting."
         ) from error
 
 
@@ -293,7 +311,11 @@ def _restore_projector(data: dict) -> Projector:
 
 
 def load_optimizer_report(report_dir: Path) -> OptimizerSnapshot:
-    """Restore the geometry, source, and FOV saved by the optimizer."""
+    """Restore saved geometry, source, and FOV using registered material data.
+
+    Project-local materials, including N-BASF2 aliases, use the current CSV
+    through the shared resolver, consistently with system snapshot replay.
+    """
     report = _read_json(report_dir / "optimization_report.json")
     projectors = report["projectors"]
     if len(projectors) != 1:
@@ -371,7 +393,7 @@ def detector_axis_pitch_mm(axis: np.ndarray, name: str) -> float:
 
 
 def build_eyebox_detector(system: OpticalSystem, eyebox: dict) -> RectangularPupil:
-    """Build the exported eyebox detector on the physical pupil plane."""
+    """Describe the logical eyebox region derived from the pupil detector."""
     pupil = next(e for e in system.elements if isinstance(e, RectangularPupil))
     return RectangularPupil(
         name="eyebox",
@@ -389,13 +411,14 @@ def build_zemax_pupil_report_specs(
     pupil_pitch_x_mm: float,
     pupil_pitch_y_mm: float,
 ) -> list[PupilReportSpec]:
-    """Configure complementary Zemax reports for pupil and eyebox detectors.
+    """Configure complementary Zemax reports from one physical pupil trace.
 
-    The larger pupil detector has enough margin to reproduce the optimizer's
-    3x3-cell physical eye window at every saved eyebox position.  The strict
-    eyebox detector has no such margin, so its report uses one non-overlapping
-    eyebox cell per position.  This preserves all edge cells without silently
-    clipping their integration windows at the detector boundary.
+    The larger pupil detector has enough margin to reproduce the configured
+    eye-pupil window at every saved eyebox position. The logical eyebox cube is
+    derived from the saved central eyebox region by fractional-pixel overlap.
+    Its report uses one non-overlapping eyebox cell per position. This
+    preserves all edge cells without adding a second coplanar OpticStudio
+    detector or clipping integration windows at the physical detector boundary.
     """
     eyebox_width_mm = float(eyebox_detector.width)
     eyebox_height_mm = float(eyebox_detector.height)
@@ -429,9 +452,9 @@ def build_zemax_pupil_report_specs(
         ),
         PupilReportSpec(
             detector_label=eyebox_detector.name,
-            # The strict detector exactly tiles the configured eyebox.  A
-            # single-cell window therefore includes every edge position and
-            # measures only flux landing inside the eyebox.
+            # The logical cube exactly tiles the configured eyebox. A
+            # single-cell window includes every edge position and measures
+            # only flux landing inside that region of the physical pupil cube.
             eye_window_width_mm=eyebox_width_mm / eye_positions_x,
             eye_window_height_mm=eyebox_height_mm / eye_positions_y,
             report_name="zemax_eyebox_report",
@@ -747,8 +770,7 @@ def build_sources(projector: Projector, fov_x: float, fov_y: float) -> list[Sour
         projector.direction,
         fov_x,
         fov_y,
-        NUM_FOV_X,
-        NUM_FOV_Y,
+        step_deg=FOV_SAMPLE_STEP_DEG,
         decimals=FOV_GRID_DECIMALS,
     )
 
@@ -837,11 +859,21 @@ def prepare_detector_export(
             detector_axis_pitch_mm(pupil_y_mm, "pupil y axis"),
         )
     )
-    exported_detectors = (pupil, eyebox_detector, *ambient_detectors)
+    exported_detectors = (pupil, *ambient_detectors)
     return DetectorExportPlan(
         pupil=pupil,
         eyebox=eyebox_detector,
         ambient=ambient_detectors,
+        derived=(
+            DerivedDetectorSpec(
+                detector_label=eyebox_detector.name,
+                source_detector_label=pupil.name,
+                half_width_x_mm=float(eyebox_detector.width) / 2.0,
+                half_width_y_mm=float(eyebox_detector.height) / 2.0,
+                pixels_x=DETECTOR_SCAN_SHAPE[0],
+                pixels_y=DETECTOR_SCAN_SHAPE[1],
+            ),
+        ),
         reports=pupil_reports,
         overlap_report=EyeboxOverlapReportSpec(detector_label=eyebox_detector.name),
         pixels_by_name={
@@ -856,7 +888,7 @@ def build_zemax_aperture_report(
     """Configure a compact vertical aperture tolerance sweep in OpticStudio."""
     return ApertureSweepReportSpec(
         aperture_label="aperture",
-        detector_labels=(detectors.pupil.name, detectors.eyebox.name),
+        detector_labels=(detectors.pupil.name,),
         opening_height_deltas_mm=APERTURE_HEIGHT_DELTAS_MM,
         vertical_shifts_mm=APERTURE_VERTICAL_SHIFTS_MM,
     )
@@ -914,6 +946,7 @@ def build_export_plan(report_dir: Path, coating_dir: Path | None) -> ZemaxExport
         aperture_report=build_zemax_aperture_report(detectors),
         coatings=prepare_coating_export(chassis, mirrors, coating_results),
         sources=tuple(build_sources(snapshot.projector, snapshot.fov_x, snapshot.fov_y)),
+        mirror_geometry_report=build_perseus_mirror_geometry_report(system),
         chassis_origin=chassis_origin,
         chassis_tilt_deg=chassis_tilt_deg,
     )
@@ -957,7 +990,12 @@ def print_export_summary(plan: ZemaxExportPlan) -> None:
         else:
             status = f"no Atlas coating, using {selected_coating}"
         print(f"  {mirror_name} | {chassis_material_name} | {selected_coating} | {status}")
-    print(f"sources       : {len(plan.sources)} FOV directions ({NUM_FOV_X}×{NUM_FOV_Y})")
+    fov_x_values = {source.fov_x_deg for source in plan.sources}
+    fov_y_values = {source.fov_y_deg for source in plan.sources}
+    print(
+        f"sources       : {len(plan.sources)} FOV directions "
+        f"({len(fov_x_values)}×{len(fov_y_values)}, {FOV_SAMPLE_STEP_DEG:g}° step)"
+    )
 
 
 def build_bundle_notes(plan: ZemaxExportPlan) -> str:
@@ -968,14 +1006,144 @@ def build_bundle_notes(plan: ZemaxExportPlan) -> str:
         f"- face coating modes: `{MIRROR_FACE_COATING_MODES}`\n"
         f"- chassis face coatings: `{plan.coatings.chassis_face_coatings}`\n"
         f"- detector pixels: `{plan.detectors.pixels_by_name}`\n"
+        f"- derived detector regions: `{plan.detectors.derived}`\n"
+        f"- FOV sample step (deg): `{FOV_SAMPLE_STEP_DEG}`\n"
+        "- FOV grid: integer step multiples centered on zero, expanded outward "
+        "to cover the saved field edges\n"
+        f"- sampled FOV x (deg): `{sorted({source.fov_x_deg for source in plan.sources})}`\n"
+        f"- sampled FOV y (deg): `{sorted({source.fov_y_deg for source in plan.sources})}`\n"
+        f"- FOV source count: `{len(plan.sources)}`\n"
         f"- eyebox overlap report: `{plan.detectors.overlap_report.report_name}`\n"
         f"- aperture height deltas (mm): `{plan.aperture_report.opening_height_deltas_mm}`\n"
         f"- aperture vertical shifts (mm): `{plan.aperture_report.vertical_shifts_mm}`\n"
         f"- optimizer run: `{plan.report_dir}`\n"
         f"- optimizer git SHA: `{plan.snapshot.git_sha}`\n"
         "- geometry source: serialized optimizer system snapshot\n"
+        "- material source: current project CSVs for registered materials; "
+        "Atlas catalog for other names\n"
+        "- mirror drawing source: `apollo14.perseus` constants captured at export\n"
         f"- coating run: `{plan.coating_dir or 'none'}`\n"
     )
+
+
+def build_perseus_mirror_geometry_report(
+    system: OpticalSystem | None = None,
+) -> MirrorGeometryReportSpec:
+    """Capture the current Perseus constants for the portable 2D drawing.
+
+    The report receives numeric values because the generated bundle must run
+    without importing Apollo14 on the OpticStudio computer. Calling this for
+    every export means a future design change is picked up from
+    :mod:`apollo14.perseus` rather than copied into report code. When a saved
+    system is supplied, its mirrors are checked first so stale optimizer
+    geometry cannot be paired with a newer source snapshot.
+    """
+    specification = MirrorGeometryReportSpec(
+        source="apollo14.perseus",
+        mirror_count=int(PERSEUS_NUM_MIRRORS),
+        mirror_width_mm=float(PERSEUS_COMBINER_WIDTH / mm),
+        mirror_plane_to_chassis_deg=float(PERSEUS_MIRROR_NORMAL_ANGLE / deg),
+        wafer_thickness_mm=float(PERSEUS_WAFER_THICKNESS / mm),
+        wafer_angle_deg=float(PERSEUS_WAFER_ANGLE / deg),
+        mirror_center_pitch_mm=float(PERSEUS_MIRROR_Y_SPACING / mm),
+        mirror_tip_plane_separation_mm=float(PERSEUS_MIRROR_Z_EXTENT / mm),
+    )
+    if system is not None:
+        _validate_mirror_geometry_snapshot(system, specification)
+    return specification
+
+
+def _validate_mirror_geometry_snapshot(
+    system: OpticalSystem,
+    specification: MirrorGeometryReportSpec,
+) -> None:
+    """Reject a saved optimizer system that predates the current constants."""
+    mirrors = [
+        element for element in system.elements if isinstance(element, PartialMirror)
+    ]
+    try:
+        mirrors.sort(key=lambda mirror: int(mirror.name.split("_", 1)[1]))
+    except (AttributeError, IndexError, ValueError) as error:
+        raise ValueError(
+            "Perseus mirror geometry validation requires names mirror_0, mirror_1, ..."
+        ) from error
+
+    mismatches = []
+    if len(mirrors) != specification.mirror_count:
+        mismatches.append(
+            f"mirror count {len(mirrors)} != {specification.mirror_count}"
+        )
+
+    def compare(label: str, values: np.ndarray, expected: float, tolerance: float) -> None:
+        values = np.asarray(values, dtype=float)
+        if (
+            values.size == 0
+            or not np.all(np.isfinite(values))
+            or not np.allclose(values, expected, rtol=2.0e-6, atol=tolerance)
+        ):
+            rendered = np.round(values, 7).tolist()
+            mismatches.append(f"{label} {rendered} != {expected:.7g}")
+
+    compare(
+        "mirror widths (mm)",
+        np.asarray([float(mirror.width) / mm for mirror in mirrors]),
+        specification.mirror_width_mm,
+        OPTIMIZER_GEOMETRY_TOLERANCE,
+    )
+    expected_height_mm = specification.mirror_tip_plane_separation_mm / np.sin(
+        np.deg2rad(specification.mirror_plane_to_chassis_deg)
+    )
+    compare(
+        "mirror heights (mm)",
+        np.asarray([float(mirror.height) / mm for mirror in mirrors]),
+        expected_height_mm,
+        OPTIMIZER_GEOMETRY_TOLERANCE,
+    )
+
+    if len(mirrors) >= 2:
+        centers_mm = np.asarray(
+            [np.asarray(mirror.position, dtype=float) / mm for mirror in mirrors]
+        )
+        compare(
+            "mirror-center pitches (mm)",
+            np.linalg.norm(np.diff(centers_mm, axis=0), axis=1),
+            specification.mirror_center_pitch_mm,
+            OPTIMIZER_GEOMETRY_TOLERANCE,
+        )
+
+    chassis = [
+        element
+        for element in system.elements
+        if isinstance(element, GlassBlock) and element.name == "chassis"
+    ]
+    if len(chassis) != 1:
+        mismatches.append(f"chassis count {len(chassis)} != 1")
+    elif mirrors:
+        chassis_normal = np.asarray(
+            chassis[0].get_face("bottom").normal, dtype=float
+        )
+        chassis_normal /= np.linalg.norm(chassis_normal)
+        mirror_normals = np.asarray(
+            [np.asarray(mirror.normal, dtype=float) for mirror in mirrors]
+        )
+        mirror_normals /= np.linalg.norm(mirror_normals, axis=1)[:, None]
+        relative_angles_deg = np.degrees(
+            np.arccos(np.clip(np.abs(mirror_normals @ chassis_normal), 0.0, 1.0))
+        )
+        compare(
+            "mirror-plane angles from chassis (deg)",
+            relative_angles_deg,
+            specification.mirror_plane_to_chassis_deg,
+            OPTIMIZER_GEOMETRY_TOLERANCE,
+        )
+
+    if mismatches:
+        raise ValueError(
+            "Saved optimizer mirror geometry does not match the current "
+            "apollo14.perseus constants: "
+            + "; ".join(mismatches)
+            + ". Rerun examples/optimize_pupil_perseus.py before exporting."
+        )
 
 
 def write_export_bundle(
@@ -998,10 +1166,12 @@ def write_export_bundle(
         face_coatings=plan.coatings.face_coatings,
         detector_pixels_by_name=plan.detectors.pixels_by_name,
         extra_pupils=plan.detectors.extra_detectors,
+        derived_detectors=plan.detectors.derived,
         pupil_reports=plan.detectors.reports,
         aperture_report=plan.aperture_report,
         coating_report=plan.coatings.report,
         eyebox_overlap_report=plan.detectors.overlap_report,
+        mirror_geometry_report=plan.mirror_geometry_report,
         min_relative_intensity=MIN_RELATIVE_INTENSITY,
         min_absolute_intensity=MIN_ABSOLUTE_INTENSITY,
         notes=build_bundle_notes(plan),

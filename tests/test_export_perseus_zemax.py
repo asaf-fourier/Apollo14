@@ -3,10 +3,12 @@
 import json
 from types import SimpleNamespace
 
+import atlas
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from apollo14.coating_materials import schott_n_basf2
 from apollo14.elements.aperture import RectangularAperture
 from apollo14.elements.glass_block import GlassBlock
 from apollo14.elements.pupil import RectangularPupil
@@ -14,14 +16,17 @@ from apollo14.export.zemax.bundle import (
     _apply_detector_pixel_overrides,
     _attach_aperture_report,
     _attach_coating_report,
+    _attach_derived_detectors,
     _attach_eyebox_overlap_report,
+    _attach_mirror_geometry_report,
     _attach_pupil_reports,
-    _clone_system_with_extra_pupils,
     _display_coating,
     _readme_header,
+    _readme_install,
     _readme_objects,
     zemax_glass_name,
 )
+from apollo14.export.zemax.formats.agf import fit_sellmeier
 from apollo14.export.zemax.placement import (
     half_extents_in_zemax_frame,
     planar_placement,
@@ -35,11 +40,20 @@ from apollo14.export.zemax.templates.zosapi_script import build_script_text, swe
 from apollo14.materials import agc_m074
 from apollo14.perseus import (
     PERSEUS_COMBINER_CENTER,
+    PERSEUS_COMBINER_HEIGHT,
+    PERSEUS_COMBINER_WIDTH,
+    PERSEUS_MIRROR_NORMAL_ANGLE,
+    PERSEUS_MIRROR_Y_SPACING,
+    PERSEUS_MIRROR_Z_EXTENT,
+    PERSEUS_NUM_MIRRORS,
     PERSEUS_PANTOSCOPIC_TILT,
+    PERSEUS_WAFER_ANGLE,
+    PERSEUS_WAFER_THICKNESS,
+    spacings_for_count,
 )
 from apollo14.projector import Projector
 from apollo14.system import OpticalSystem
-from apollo14.units import deg, nm
+from apollo14.units import deg, mm, nm
 from examples import export_perseus_zemax
 from helios.combiner_params import CombinerParams
 from helios.io import _serialize_projector, _serialize_system
@@ -49,6 +63,121 @@ from helios.perseus_params import build_parametrized_perseus
 def test_perseus_export_defaults_to_physical_stack_coatings():
     assert export_perseus_zemax.FRONT_FACE_COATING_MODE == "stack"
     assert export_perseus_zemax.BACK_FACE_COATING_MODE is None
+
+
+def test_perseus_mirror_report_captures_live_design_constants(monkeypatch):
+    specification = export_perseus_zemax.build_perseus_mirror_geometry_report()
+    serialized = specification.as_dict()
+
+    assert serialized["source"] == "apollo14.perseus"
+    assert serialized["mirror_count"] == PERSEUS_NUM_MIRRORS
+    assert serialized["mirror_width_mm"] == pytest.approx(
+        float(PERSEUS_COMBINER_WIDTH / mm)
+    )
+    assert serialized["mirror_plane_to_chassis_deg"] == pytest.approx(
+        float(PERSEUS_MIRROR_NORMAL_ANGLE / deg)
+    )
+    assert serialized["wafer_thickness_mm"] == pytest.approx(
+        float(PERSEUS_WAFER_THICKNESS / mm)
+    )
+    assert serialized["wafer_angle_deg"] == pytest.approx(
+        float(PERSEUS_WAFER_ANGLE / deg)
+    )
+    assert serialized["mirror_center_pitch_mm"] == pytest.approx(
+        float(PERSEUS_MIRROR_Y_SPACING / mm)
+    )
+    assert serialized["mirror_tip_plane_separation_mm"] == pytest.approx(
+        float(PERSEUS_MIRROR_Z_EXTENT / mm)
+    )
+
+    params = CombinerParams.initial(num_mirrors=PERSEUS_NUM_MIRRORS)._replace(
+        spacings=spacings_for_count(PERSEUS_NUM_MIRRORS)
+    )
+    current_system = build_parametrized_perseus(
+        params,
+        probe_wavelengths=jnp.array([550.0]) * nm,
+        glass_material=agc_m074,
+    )
+    validated = export_perseus_zemax.build_perseus_mirror_geometry_report(
+        current_system
+    )
+    assert validated == specification
+
+    replacement_extent = float(PERSEUS_MIRROR_Z_EXTENT) * 1.137
+    monkeypatch.setattr(
+        export_perseus_zemax,
+        "PERSEUS_MIRROR_Z_EXTENT",
+        replacement_extent,
+    )
+    updated = export_perseus_zemax.build_perseus_mirror_geometry_report()
+    assert updated.mirror_tip_plane_separation_mm == pytest.approx(
+        replacement_extent / mm
+    )
+    with pytest.raises(ValueError, match="Saved optimizer mirror geometry"):
+        export_perseus_zemax.build_perseus_mirror_geometry_report(current_system)
+
+    prescription = SimpleNamespace(document={})
+    _attach_mirror_geometry_report(prescription, specification)
+    assert prescription.document["analyses"]["mirror_geometry"] == serialized
+
+
+def test_exporter_restores_shared_custom_materials():
+    for material in (atlas.Materials.Air, schott_n_basf2):
+        assert export_perseus_zemax._material_named(material.name) is material
+
+
+def test_sellmeier_fit_accepts_current_atlas_tabulated_material():
+    fit = fit_sellmeier(schott_n_basf2)
+
+    assert fit.rms_index_error < 5e-5
+    assert np.allclose(fit.wavelength_range_um, (0.4047, 2.3254), atol=1e-6)
+    assert np.isclose(fit.index_d, 1.66446, atol=2e-5)
+
+
+def test_eyebox_region_is_centered_on_the_single_physical_pupil_detector():
+    system = OpticalSystem()
+    pupil = RectangularPupil(
+        name="pupil",
+        position=jnp.array([1.0, 2.0, 3.0]),
+        normal=jnp.array([0.0, 0.0, -1.0]),
+        width=14.0,
+        height=18.0,
+    )
+    system.add(pupil)
+
+    eyebox = export_perseus_zemax.build_eyebox_detector(
+        system,
+        {"half_x": 4.0, "half_y": 4.0},
+    )
+
+    assert np.allclose(eyebox.position, pupil.position)
+    assert np.allclose(eyebox.normal, pupil.normal)
+    assert eyebox.width == 8.0
+    assert eyebox.height == 8.0
+
+
+def test_shared_scan_shape_reaches_physical_and_derived_detectors(tmp_path, monkeypatch):
+    system = build_parametrized_perseus(
+        CombinerParams.initial(),
+        probe_wavelengths=jnp.array([550.0]) * nm,
+        glass_material=agc_m074,
+    )
+    snapshot = SimpleNamespace(
+        system=system, eyebox={"half_x": 4.0, "half_y": 4.0, "nx": 8, "ny": 8}
+    )
+    np.savez(tmp_path / "response.npz", pupil_x_mm=[-1.0, 0.0, 1.0], pupil_y_mm=[-1.0, 0.0, 1.0])
+    # A rectangular override catches swapped axes and independent hardcoded defaults.
+    shape = (32, 48)
+    monkeypatch.setattr(export_perseus_zemax, "DETECTOR_SCAN_SHAPE", shape)
+    plan = export_perseus_zemax.prepare_detector_export(snapshot, tmp_path)
+
+    assert set(plan.pixels_by_name) == {
+        "pupil", "ambient_y_neg", "ambient_y_pos", "ambient_z_neg", "ambient_z_pos"
+    }
+    assert all(pixels == shape for pixels in plan.pixels_by_name.values())
+    assert len(plan.derived) == 1
+    assert plan.derived[0].detector_label == "eyebox"
+    assert (plan.derived[0].pixels_x, plan.derived[0].pixels_y) == shape
 
 
 def test_exported_fov_metadata_uses_clean_rounded_steps():
@@ -63,9 +192,21 @@ def test_exported_fov_metadata_uses_clean_rounded_steps():
 
     sources = export_perseus_zemax.build_sources(projector, 10.0 * deg, 12.0 * deg)
 
-    assert sorted({source.fov_x_deg for source in sources}) == [-5.0, 0.0, 5.0]
-    assert sorted({source.fov_y_deg for source in sources}) == [-6.0, 0.0, 6.0]
+    step = export_perseus_zemax.FOV_SAMPLE_STEP_DEG
+    x_limit = np.ceil(5.0 / step) * step
+    y_limit = np.ceil(6.0 / step) * step
+    expected_x = np.arange(-x_limit, x_limit + step / 2, step).tolist()
+    expected_y = np.arange(-y_limit, y_limit + step / 2, step).tolist()
+    expected_count = len(expected_x) * len(expected_y)
+    assert len(sources) == expected_count
+    assert len({source.label for source in sources}) == expected_count
+    assert sorted({source.fov_x_deg for source in sources}) == expected_x
+    assert sorted({source.fov_y_deg for source in sources}) == expected_y
     assert all(source.direction.dtype == np.float64 for source in sources)
+    on_axis = [source for source in sources if (source.fov_x_deg, source.fov_y_deg) == (0, 0)]
+    assert len(on_axis) == 1
+    assert on_axis[0].label == "fov_p0_p0"
+    np.testing.assert_array_equal(on_axis[0].direction, projector.direction)
     assert export_perseus_zemax._fov_source_label(0.25, -0.5) == "fov_p0p25_m0p5"
 
     prescription = build_prescription(
@@ -79,11 +220,25 @@ def test_exported_fov_metadata_uses_clean_rounded_steps():
     exported_sources = [
         entry for entry in prescription.objects if entry["type"] == "source_two_angle"
     ]
-    assert sorted({entry["tilt_deg"][0] for entry in exported_sources}) == [85.0, 90.0, 95.0]
-    assert sorted({entry["tilt_deg"][1] for entry in exported_sources}) == [-6.0, 0.0, 6.0]
+    assert sorted({entry["tilt_deg"][0] for entry in exported_sources}) == [
+        90.0 + angle for angle in expected_x
+    ]
+    assert sorted({entry["tilt_deg"][1] for entry in exported_sources}) == expected_y
     for entry in exported_sources:
         traced_direction = tilts_to_rotation(*entry["tilt_deg"])[:, 2]
         assert np.allclose(traced_direction, entry["intended_direction"], atol=1e-9)
+
+
+def test_source_grid_follows_the_shared_step_configuration(monkeypatch):
+    monkeypatch.setattr(export_perseus_zemax, "FOV_SAMPLE_STEP_DEG", 3.0)
+    projector = Projector.uniform(
+        position=jnp.zeros(3), direction=jnp.array([0.0, -1.0, 0.0]),
+        beam_width=1.0, beam_height=1.0, nx=1, ny=1,
+    )
+    sources = export_perseus_zemax.build_sources(projector, 10.0 * deg, 12.0 * deg)
+    assert len(sources) == 25
+    assert sorted({source.fov_x_deg for source in sources}) == [-6, -3, 0, 3, 6]
+    assert sorted({source.fov_y_deg for source in sources}) == [-6, -3, 0, 3, 6]
 
 
 def test_saved_detector_axes_require_uniform_nonzero_spacing():
@@ -159,10 +314,11 @@ def test_bundle_summary_shows_face_coating_when_object_coating_is_absent():
     )
 
 
-def test_export_bundle_helpers_can_add_and_relabel_secondary_detector():
+def test_export_bundle_derives_eyebox_reports_from_the_physical_pupil_detector():
     system = build_parametrized_perseus(
         CombinerParams.initial(),
         probe_wavelengths=jnp.array([550.0]) * nm,
+        glass_material=agc_m074,
     )
     pupil = next(e for e in system.elements if isinstance(e, RectangularPupil))
     eyebox = RectangularPupil(
@@ -173,9 +329,8 @@ def test_export_bundle_helpers_can_add_and_relabel_secondary_detector():
         height=8.0,
     )
 
-    cloned = _clone_system_with_extra_pupils(system, [eyebox])
     prescription = build_prescription(
-        cloned,
+        system,
         chassis_pivot=PERSEUS_COMBINER_CENTER,
         chassis_tilt_deg=float(-PERSEUS_PANTOSCOPIC_TILT / deg),
         sources=[],
@@ -183,7 +338,20 @@ def test_export_bundle_helpers_can_add_and_relabel_secondary_detector():
         glass_names={agc_m074.name: zemax_glass_name(agc_m074.name)},
         detector_pixels=(140, 180),
     )
-    _apply_detector_pixel_overrides(prescription, {"pupil": (140, 180), "eyebox": (80, 80)})
+    _apply_detector_pixel_overrides(prescription, {"pupil": (140, 180)})
+    _attach_derived_detectors(
+        prescription,
+        [
+            export_perseus_zemax.DerivedDetectorSpec(
+                detector_label="eyebox",
+                source_detector_label="pupil",
+                half_width_x_mm=4.0,
+                half_width_y_mm=4.0,
+                pixels_x=80,
+                pixels_y=80,
+            )
+        ],
+    )
     report_specs = export_perseus_zemax.build_zemax_pupil_report_specs(
         pupil,
         eyebox,
@@ -202,11 +370,21 @@ def test_export_bundle_helpers_can_add_and_relabel_secondary_detector():
     )
 
     detectors = [entry for entry in prescription.objects if entry["type"] == "detector_rectangle"]
-    assert [entry["comment"] for entry in detectors] == ["pupil", "eyebox"]
+    assert [entry["comment"] for entry in detectors] == ["pupil"]
     assert detectors[0]["data"]["pixels_x"] == 140
     assert detectors[0]["data"]["pixels_y"] == 180
-    assert detectors[1]["data"]["pixels_x"] == 80
-    assert detectors[1]["data"]["pixels_y"] == 80
+    assert prescription.document["analyses"]["derived_detectors"] == [
+        {
+            "detector_label": "eyebox",
+            "source_detector_label": "pupil",
+            "half_width_x_mm": 4.0,
+            "half_width_y_mm": 4.0,
+            "pixels_x": 80,
+            "pixels_y": 80,
+            "center_x_mm": 0.0,
+            "center_y_mm": 0.0,
+        }
+    ]
     reports = prescription.document["analyses"]["pupil_reports"]
     assert [report["detector_label"] for report in reports] == ["pupil", "eyebox"]
     assert [report["report_name"] for report in reports] == [
@@ -221,7 +399,7 @@ def test_export_bundle_helpers_can_add_and_relabel_secondary_detector():
     assert reports[1]["export_angular_response"] is True
     assert all(report["eye_positions_x"] == 8 for report in reports)
     aperture = prescription.document["analyses"]["aperture_report"]
-    assert aperture["detector_labels"] == ["pupil", "eyebox"]
+    assert aperture["detector_labels"] == ["pupil"]
     assert aperture["opening_height_deltas_mm"] == list(
         aperture_report.opening_height_deltas_mm
     )
@@ -292,6 +470,7 @@ def test_ambient_detectors_bound_the_chassis_and_pupil_box():
     system = build_parametrized_perseus(
         CombinerParams.initial(),
         probe_wavelengths=jnp.array([550.0]) * nm,
+        glass_material=agc_m074,
     )
     ambient = export_perseus_zemax.build_ambient_detectors(system)
 
@@ -344,6 +523,7 @@ def test_partial_mirrors_inherit_the_chassis_material_name():
     system = build_parametrized_perseus(
         CombinerParams.initial(),
         probe_wavelengths=jnp.array([550.0]) * nm,
+        glass_material=agc_m074,
     )
     prescription = build_prescription(
         system,
@@ -367,6 +547,7 @@ def test_chassis_all_faces_get_ideal_export_coatings():
     system = build_parametrized_perseus(
         CombinerParams.initial(),
         probe_wavelengths=jnp.array([550.0]) * nm,
+        glass_material=agc_m074,
     )
     chassis = next(
         element
@@ -467,7 +648,9 @@ def test_generated_sweep_script_builds_position_space_cubes_for_all_detectors():
     assert "_run_position_space_sweep(" in text
     assert "configure_sources_for_polychromatic_trace" in text
     assert "set_sources_wavenumber" not in text
-    assert "NCE.GetDetectorData(data=0: flux per pixel)" in text
+    assert "NCE.GetAllDetectorDataSafe(data=0: flux per pixel)" in text
+    assert "NCE.GetDetectorData(data=0: per-pixel fallback)" in text
+    assert "ray_trace.NumberOfCores = int(available_cores)" in text
     assert "ApertureSweepReport" in text
     assert "_set_aperture_vertical_state" in text
     assert "_APERTURE_Y1_HALF_WIDTH_CANDIDATES" in text
@@ -510,12 +693,23 @@ def test_generated_build_script_dumps_layout_inventory_on_missing_settings():
     assert "USEPOLARIZATION" in text
 
 
-def test_export_uses_saved_chassis_geometry_for_plain_pob(tmp_path):
+@pytest.mark.parametrize(
+    ("saved_material_name", "glass_material"),
+    [
+        (agc_m074.name, agc_m074),
+        (schott_n_basf2.name, schott_n_basf2),
+        ("Schott_N-BASF2", schott_n_basf2),
+    ],
+)
+def test_export_uses_saved_chassis_geometry_for_plain_pob(
+    tmp_path, saved_material_name, glass_material
+):
     params = CombinerParams.initial()
     system = build_parametrized_perseus(
         params,
         probe_wavelengths=jnp.array([500.0, 600.0]) * nm,
         projector_glass_length=9.0,
+        glass_material=glass_material,
     )
     projector = Projector.uniform(
         position=jnp.array([7.0, 40.0, -1.0]),
@@ -533,9 +727,14 @@ def test_export_uses_saved_chassis_geometry_for_plain_pob(tmp_path):
         "final_params": {"spacings": np.asarray(params.spacings).tolist()},
         "eyebox": {"half_x": 4.0, "half_y": 4.0, "nx": 8, "ny": 8},
     }
+    for element in report["system"]["elements"]:
+        if element["type"] == "GlassBlock":
+            element["material"] = saved_material_name
     (tmp_path / "optimization_report.json").write_text(json.dumps(report))
 
     snapshot = export_perseus_zemax.load_optimizer_report(tmp_path)
+    chassis = next(e for e in snapshot.system.elements if isinstance(e, GlassBlock))
+    assert chassis.material is glass_material
     pivot, tilt_deg = export_perseus_zemax.chassis_pose(snapshot.system)
     prescription = build_prescription(
         snapshot.system,
@@ -543,7 +742,7 @@ def test_export_uses_saved_chassis_geometry_for_plain_pob(tmp_path):
         chassis_tilt_deg=tilt_deg,
         sources=[],
         trace_wavelengths=jnp.array([550.0]) * nm,
-        glass_names={agc_m074.name: zemax_glass_name(agc_m074.name)},
+        glass_names={glass_material.name: zemax_glass_name(glass_material.name)},
     )
 
     assert prescription.object_named("chassis")["data"]["polygon_file"] == ("chassis.POB")
@@ -554,7 +753,11 @@ def test_export_uses_saved_chassis_geometry_for_plain_pob(tmp_path):
             if line.startswith("V ")
         ]
     )
-    assert np.isclose(np.ptp(vertices[:4, 1]), 21.0, atol=1e-3)
+    assert np.isclose(
+        np.ptp(vertices[:4, 1]),
+        float(PERSEUS_COMBINER_HEIGHT) + 9.0,
+        atol=1e-3,
+    )
     assert np.allclose(snapshot.projector.position, projector.position, atol=1e-4)
     assert snapshot.fov_x == 0.2
     assert snapshot.fov_y == 0.3
@@ -563,11 +766,310 @@ def test_export_uses_saved_chassis_geometry_for_plain_pob(tmp_path):
 def test_generated_builder_installs_bundle_pobs_before_creating_model():
     text = build_script_text()
     install_call = (
-        "    _install_polygon_files(\n"
-        '        prescription_directory, prescription["objects"], application)'
+        "        _install_polygon_files(\n"
+        '            prescription_directory, prescription["objects"], application)'
     )
 
     assert install_call in text
-    assert text.index(install_call) < text.index("    system.New(False)")
+    assert text.index(install_call) < text.index("        system.New(False)")
     assert "filecmp.cmp(source_path, target_path, shallow=False)" in text
     assert "APOLLO14_ZEMAX_POLYGON_OBJECTS_DIR" in text
+
+
+def test_generated_builder_installs_exact_bundle_glass_before_creating_model(
+    tmp_path, monkeypatch
+):
+    text = build_script_text()
+    install_call = (
+        "        catalog_install = _install_glass_catalog(\n"
+        '            prescription_directory, settings.get("glass_catalog"), application,\n'
+        '            settings.get("glass_catalog_materials", ()))'
+    )
+
+    assert install_call in text
+    assert text.index(install_call) < text.index("        system.New(False)")
+    assert "APOLLO14_ZEMAX_GLASSCAT_DIR" in text
+    assert "Installed exact glass catalog" in text
+    assert "Removed stale glass catalog cache" in text
+    assert "_restart_after_catalog_install" in text
+    assert "Added and verified required glass catalog" in text
+
+    import sys
+    import types
+
+    from tests.zosapi_test_helpers import generated_builder_module
+
+    monkeypatch.setitem(sys.modules, "clr", types.ModuleType("clr"))
+    builder = generated_builder_module()
+    source_directory = tmp_path / "bundle"
+    source_directory.mkdir()
+    source = source_directory / "APOLLO14.AGF"
+    source.write_text("NM TESTGLASS 2 0 1.5 50 0 0 0\n", encoding="utf-8")
+    samples = tmp_path / "zemax-data" / "Samples"
+    samples.mkdir(parents=True)
+    glasscat = tmp_path / "zemax-data" / "Glasscat"
+    glasscat.mkdir()
+    (glasscat / "APOLLO14.AGF").write_text(
+        "NM OLDGLASS 2 0 1.4 40 0 0 0\n", encoding="utf-8"
+    )
+    binary_cache = glasscat / "APOLLO14.BGF"
+    binary_cache.write_bytes(b"stale binary cache")
+
+    installed = builder._install_glass_catalog(
+        str(source_directory),
+        "APOLLO14",
+        SimpleNamespace(SamplesDir=str(samples)),
+        ["TESTGLASS"],
+    )
+
+    installed_path = tmp_path / "zemax-data" / "Glasscat" / "APOLLO14.AGF"
+    assert installed.path == str(installed_path)
+    assert installed.changed is True
+    assert installed_path.read_bytes() == source.read_bytes()
+    assert not binary_cache.exists()
+
+    binary_cache.write_bytes(b"current binary cache")
+    unchanged = builder._install_glass_catalog(
+        str(source_directory),
+        "APOLLO14",
+        SimpleNamespace(SamplesDir=str(samples)),
+        ["TESTGLASS"],
+    )
+    assert unchanged.path == str(installed_path)
+    assert unchanged.changed is False
+    assert binary_cache.read_bytes() == b"current binary cache"
+
+    source.write_text("NM DIFFERENT 2 0 1.5 50 0 0 0\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="different exports"):
+        builder._install_glass_catalog(
+            str(source_directory),
+            "APOLLO14",
+            SimpleNamespace(SamplesDir=str(samples)),
+            ["TESTGLASS"],
+        )
+
+    class Catalogs:
+        def __init__(self):
+            self.in_use = False
+
+        def GetAvailableCatalogs(self):  # noqa: N802 - mirrors ZOS-API.
+            return ["SCHOTT", "APOLLO14.AGF"]
+
+        def AddCatalog(self, name):  # noqa: N802 - mirrors ZOS-API.
+            assert name == "APOLLO14"
+            self.in_use = True
+            return True
+
+        def IsCatalogInUse(self, name):  # noqa: N802 - mirrors ZOS-API.
+            assert name == "APOLLO14"
+            return self.in_use
+
+    catalogs = Catalogs()
+    system = SimpleNamespace(
+        SystemData=SimpleNamespace(MaterialCatalogs=catalogs)
+    )
+    builder._add_required_glass_catalog(system, "APOLLO14")
+    assert catalogs.in_use is True
+
+
+def test_generated_builder_keeps_catalog_cache_safe_if_publish_fails(
+    tmp_path, monkeypatch
+):
+    import sys
+    import types
+
+    from tests.zosapi_test_helpers import generated_builder_module
+
+    monkeypatch.setitem(sys.modules, "clr", types.ModuleType("clr"))
+    builder = generated_builder_module()
+    source_directory = tmp_path / "bundle"
+    source_directory.mkdir()
+    source = source_directory / "APOLLO14.AGF"
+    source.write_text("NM NEWGLASS 2 0 1.5 50 0 0 0\n", encoding="utf-8")
+    samples = tmp_path / "zemax-data" / "Samples"
+    samples.mkdir(parents=True)
+    glasscat = tmp_path / "zemax-data" / "Glasscat"
+    glasscat.mkdir()
+    installed = glasscat / "APOLLO14.AGF"
+    old_bytes = b"NM OLDGLASS 2 0 1.4 40 0 0 0\n"
+    installed.write_bytes(old_bytes)
+    binary_cache = glasscat / "APOLLO14.BGF"
+    binary_cache.write_bytes(b"old compiled cache")
+
+    def reject_publish(_source, _target):
+        raise OSError("simulated publish failure")
+
+    monkeypatch.setattr(builder.os, "replace", reject_publish)
+
+    with pytest.raises(OSError, match="simulated publish failure"):
+        builder._install_glass_catalog(
+            str(source_directory),
+            "APOLLO14",
+            SimpleNamespace(SamplesDir=str(samples)),
+            ["NEWGLASS"],
+        )
+
+    assert installed.read_bytes() == old_bytes
+    assert not binary_cache.exists()
+    assert list(glasscat.glob(".APOLLO14.AGF.*.tmp")) == []
+
+
+def test_generated_builder_closes_replacement_after_failed_catalog_restart(
+    monkeypatch,
+):
+    import sys
+    import types
+
+    from tests.zosapi_test_helpers import generated_builder_module
+
+    monkeypatch.setitem(sys.modules, "clr", types.ModuleType("clr"))
+    builder = generated_builder_module()
+    original = SimpleNamespace(name="original")
+    replacements = [
+        SimpleNamespace(name=f"replacement-{index}")
+        for index in range(1, 4)
+    ]
+    replacement_iterator = iter(replacements)
+    closed = []
+    monkeypatch.setattr(builder, "disconnect", closed.append)
+    monkeypatch.setattr(builder.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        builder,
+        "_open_application",
+        lambda _zosapi: (next(replacement_iterator), "standalone"),
+    )
+
+    def reject_application(_application, _zosapi):
+        raise RuntimeError("invalid replacement")
+
+    monkeypatch.setattr(builder, "_validate_application", reject_application)
+
+    with pytest.raises(RuntimeError, match="3 attempts") as error:
+        builder._restart_after_catalog_install(object(), original)
+
+    assert isinstance(error.value.__cause__, RuntimeError)
+    assert str(error.value.__cause__) == "invalid replacement"
+    assert closed == [original, *replacements]
+
+
+def test_generated_builder_restarts_after_catalog_change(monkeypatch):
+    import sys
+    import types
+
+    from tests.zosapi_test_helpers import generated_builder_module
+
+    monkeypatch.setitem(sys.modules, "clr", types.ModuleType("clr"))
+    builder = generated_builder_module()
+    original = SimpleNamespace(name="original")
+    replacement_system = SimpleNamespace(name="replacement-system")
+    replacement = SimpleNamespace(PrimarySystem=replacement_system)
+    closed = []
+    delays = []
+    monkeypatch.setattr(builder, "disconnect", closed.append)
+    monkeypatch.setattr(builder.time, "sleep", delays.append)
+    monkeypatch.setattr(
+        builder,
+        "_open_application",
+        lambda _zosapi: (replacement, "standalone"),
+    )
+    monkeypatch.setattr(
+        builder,
+        "_validate_application",
+        lambda _application, _zosapi: None,
+    )
+
+    observed_application, observed_system = (
+        builder._restart_after_catalog_install(object(), original)
+    )
+
+    assert observed_application is replacement
+    assert observed_system is replacement_system
+    assert closed == [original]
+    assert delays == [0.5]
+
+
+def test_generated_builder_closes_application_when_connect_validation_fails(
+    monkeypatch,
+):
+    import sys
+    import types
+
+    from tests.zosapi_test_helpers import generated_builder_module
+
+    monkeypatch.setitem(sys.modules, "clr", types.ModuleType("clr"))
+    builder = generated_builder_module()
+    zosapi = object()
+    application = SimpleNamespace(name="invalid-application")
+    closed = []
+    monkeypatch.setattr(builder, "_find_net_helper", lambda: "helper.dll")
+    monkeypatch.setattr(builder, "_load_zosapi_runtime", lambda _helper: zosapi)
+    monkeypatch.setattr(
+        builder,
+        "_open_application",
+        lambda _zosapi: (application, "standalone"),
+    )
+
+    def reject_application(_application, _zosapi):
+        raise RuntimeError("invalid license")
+
+    monkeypatch.setattr(builder, "_validate_application", reject_application)
+    monkeypatch.setattr(builder, "disconnect", closed.append)
+
+    with pytest.raises(RuntimeError, match="invalid license"):
+        builder.connect()
+
+    assert closed == [application]
+
+
+def test_generated_builder_closes_application_when_build_fails(monkeypatch):
+    import sys
+    import types
+
+    from tests.zosapi_test_helpers import generated_builder_module
+
+    monkeypatch.setitem(sys.modules, "clr", types.ModuleType("clr"))
+    builder = generated_builder_module()
+    application = SimpleNamespace(name="application")
+    system = SimpleNamespace(
+        New=lambda _save: None,
+        MakeNonSequential=lambda: None,
+    )
+    zosapi = SimpleNamespace(Editors=SimpleNamespace(NCE=object()))
+    prescription = {
+        "system": {},
+        "objects": [],
+    }
+    closed = []
+    monkeypatch.setattr(
+        builder,
+        "connect",
+        lambda: (zosapi, application, system),
+    )
+    monkeypatch.setattr(
+        builder,
+        "_load_prescription",
+        lambda _path: (prescription, "/bundle"),
+    )
+    monkeypatch.setattr(builder, "_print_mirror_coating_plan", lambda _p: None)
+    monkeypatch.setattr(builder, "_install_glass_catalog", lambda *_args: None)
+    monkeypatch.setattr(builder, "_install_coating_file", lambda *_args: None)
+    monkeypatch.setattr(builder, "_install_polygon_files", lambda *_args: None)
+
+    def fail_settings(*_args):
+        raise RuntimeError("settings rejected")
+
+    monkeypatch.setattr(builder, "_apply_system_settings", fail_settings)
+    monkeypatch.setattr(builder, "disconnect", closed.append)
+
+    with pytest.raises(RuntimeError, match="settings rejected"):
+        builder.build("prescription.json", "model.zmx")
+
+    assert closed == [application]
+
+
+def test_bundle_readme_says_glass_install_is_automatic():
+    text = _readme_install("APOLLO14", "APOLLO14_COATINGS.DAT")
+
+    assert "copied and byte-verified" in text
+    assert "on every build" in text
+    assert "APOLLO14_ZEMAX_GLASSCAT_DIR" in text

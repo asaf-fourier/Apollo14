@@ -12,7 +12,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-try:
+if __package__:  # Imported as part of Apollo14.
     from .eyebox_overlap_geometry import (
         BoundingQuad,
         Polygon,
@@ -23,7 +23,8 @@ try:
         polygon_dict,
         rectangle_from_spans,
     )
-except ImportError:  # Standalone copies in a generated Zemax bundle.
+    from .html_plotting import mean_over_x
+else:  # Imported from the flat reporting directory in a generated bundle.
     from eyebox_overlap_geometry import (  # type: ignore[no-redef]
         BoundingQuad,
         Polygon,
@@ -34,6 +35,7 @@ except ImportError:  # Standalone copies in a generated Zemax bundle.
         polygon_dict,
         rectangle_from_spans,
     )
+    from html_plotting import mean_over_x  # type: ignore[no-redef]
 
 SCHEMA = "apollo14.eyebox_field_overlap"
 SCHEMA_VERSION = 13
@@ -127,6 +129,7 @@ class FieldBounds:
     dense_zone_pixel_count: int
     dense_zone_area_mm2: float
     polygon: Polygon
+    mean_over_x: tuple = ()
 
     def as_dict(self):
         return {
@@ -140,6 +143,7 @@ class FieldBounds:
             "dense_zone_pixel_count": self.dense_zone_pixel_count,
             "dense_zone_area_mm2": self.dense_zone_area_mm2,
             "bounding_polygon": self.polygon.as_dict(),
+            "mean_over_x": list(self.mean_over_x),
         }
 
 
@@ -162,6 +166,7 @@ class EyeboxOverlapResult:
     fields: tuple
     overlap_polygon: object
     contained_overlap_quad: object
+    pixel_y_center_mm: tuple = ()
 
     @property
     def bounding_polygon_intersection(self):
@@ -224,6 +229,7 @@ class EyeboxOverlapResult:
                 "label": self.detector_label,
                 "pixels_x": len(self.pixel_x_edges_mm) - 1,
                 "pixels_y": len(self.pixel_y_edges_mm) - 1,
+                "pixel_y_center_mm": list(self.pixel_y_center_mm),
                 "bounding_rectangle": detector.as_dict(),
             },
             "fields": [field.as_dict() for field in self.fields],
@@ -296,6 +302,7 @@ def calculate_eyebox_overlap(
                 dense_zone_pixel_count=dense_count,
                 dense_zone_area_mm2=dense_area,
                 polygon=polygon,
+                mean_over_x=tuple(mean_over_x(field_flux)),
             )
         )
 
@@ -315,6 +322,7 @@ def calculate_eyebox_overlap(
         fields=tuple(fields),
         overlap_polygon=overlap_polygon,
         contained_overlap_quad=largest_inscribed_quad(overlap_polygon),
+        pixel_y_center_mm=tuple(float(value) for value in pixel_y_center_mm),
     )
 
 

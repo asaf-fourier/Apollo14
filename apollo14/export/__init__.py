@@ -12,14 +12,18 @@ in as plain arrays (see ``examples/export_perseus_zemax.py``).
 
 from apollo14.export.zemax import (
     ApertureSweepReportSpec,
+    DerivedDetectorSpec,
     EyeboxOverlapReportSpec,
+    MirrorGeometryReportSpec,
     PupilReportSpec,
     export_zemax_bundle,
 )
 
 __all__ = [
     "ApertureSweepReportSpec",
+    "DerivedDetectorSpec",
     "EyeboxOverlapReportSpec",
+    "MirrorGeometryReportSpec",
     "PupilReportSpec",
     "export_zemax_bundle",
 ]

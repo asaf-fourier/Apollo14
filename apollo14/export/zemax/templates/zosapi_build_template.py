@@ -39,6 +39,8 @@ NET_HELPER_CANDIDATE_ENV_VARS = (
 )
 NET_HELPER_FILE_NAME = "ZOSAPI_NetHelper.dll"
 ZOSAPI_DLL_NAMES = ("ZOSAPI.dll", "ZOSAPI_Interfaces.dll")
+CATALOG_RESTART_ATTEMPTS = 3
+CATALOG_RESTART_DELAY_SECONDS = 0.5
 OPTICSTUDIO_INSTALL_HINTS = (
     ("Ansys", "Zemax OpticStudio", "ZOS-API", "Libraries", NET_HELPER_FILE_NAME),
     ("Ansys Zemax OpticStudio 2025 R1", "ZOS-API", "Libraries",
@@ -300,42 +302,6 @@ def _open_application(ZOSAPI):
     return application, mode
 
 
-def _validate_application(application, ZOSAPI):
-    """Reject connections that cannot legally use the API."""
-    if application is None:
-        _log_startup(
-            "No OpticStudio application is available after startup")
-        raise RuntimeError(
-            "Could not open OpticStudio. Either no licence seat is free for a "
-            "standalone application.")
-    license_description = describe_license(application, ZOSAPI)
-    _log_startup(f"OpticStudio license status: {license_description}")
-    if not application.IsValidLicenseForAPI:
-        raise RuntimeError(
-            "This OpticStudio licence does not permit ZOS-API use. ZOS-API is "
-            "included from the Professional edition upward.")
-
-
-def connect():
-    """Open an OpticStudio session and return ``(ZOSAPI, application, system)``.
-
-    Starts a standalone headless OpticStudio session.
-
-    Edition requirements: non-sequential mode and ZOS-API are both included from
-    the Professional edition upward, and every licence issued from 2023 R1
-    onward has non-sequential ray tracing. Only a legacy pre-2023-R1 Standard
-    licence, which was sequential-only, cannot run this model at all.
-    """
-    _log_startup("Beginning OpticStudio connection")
-    helper = _find_net_helper()
-    ZOSAPI = _load_zosapi_runtime(helper)
-    application, mode = _open_application(ZOSAPI)
-    _validate_application(application, ZOSAPI)
-
-    _log_startup(f"Connected to OpticStudio ({mode})")
-    return ZOSAPI, application, application.PrimarySystem
-
-
 def describe_license(application, ZOSAPI):
     """Return a readable license description for the active application."""
     license_status = getattr(application, "LicenseStatus", None)
@@ -355,9 +321,213 @@ def describe_license(application, ZOSAPI):
     return f"{license_status!r}"
 
 
+def _validate_application(application, ZOSAPI):
+    """Reject connections that cannot legally use the API."""
+    if application is None:
+        _log_startup(
+            "No OpticStudio application is available after startup")
+        raise RuntimeError(
+            "Could not open OpticStudio. Either no licence seat is free for a "
+            "standalone application.")
+    license_description = describe_license(application, ZOSAPI)
+    _log_startup(f"OpticStudio license status: {license_description}")
+    if not application.IsValidLicenseForAPI:
+        raise RuntimeError(
+            "This OpticStudio licence does not permit ZOS-API use. ZOS-API is "
+            "included from the Professional edition upward.")
+
+
 def disconnect(application):
     """Close the standalone OpticStudio session started by this script."""
     application.CloseApplication()
+
+
+def _disconnect_after_failure(application, context):
+    """Close a partially initialized application without masking its error."""
+    try:
+        disconnect(application)
+    except Exception as close_error:  # noqa: BLE001
+        _log_startup(
+            f"Could not close OpticStudio after {context}: {close_error!r}")
+
+
+def _open_validated_application(ZOSAPI, failure_context):
+    """Open one application and return its validated primary system.
+
+    This function owns a partially opened application until validation is
+    complete. A caller therefore receives either a fully usable tuple or an
+    exception after the partial application has been closed.
+    """
+    application = None
+    try:
+        application, mode = _open_application(ZOSAPI)
+        _validate_application(application, ZOSAPI)
+        system = application.PrimarySystem
+        if system is None:
+            raise RuntimeError(
+                "OpticStudio opened without an accessible PrimarySystem.")
+    except Exception:
+        if application is not None:
+            _disconnect_after_failure(application, failure_context)
+        raise
+    return application, system, mode
+
+
+def connect():
+    """Open an OpticStudio session and return ``(ZOSAPI, application, system)``.
+
+    Starts a standalone headless OpticStudio session.
+
+    Edition requirements: non-sequential mode and ZOS-API are both included from
+    the Professional edition upward, and every licence issued from 2023 R1
+    onward has non-sequential ray tracing. Only a legacy pre-2023-R1 Standard
+    licence, which was sequential-only, cannot run this model at all.
+    """
+    _log_startup("Beginning OpticStudio connection")
+    helper = _find_net_helper()
+    ZOSAPI = _load_zosapi_runtime(helper)
+    application, system, mode = _open_validated_application(
+        ZOSAPI, "connection validation")
+    _log_startup(f"Connected to OpticStudio ({mode})")
+    return ZOSAPI, application, system
+
+
+class GlassCatalogInstall(NamedTuple):
+    """Result of installing one bundle-owned AGF into Zemax data."""
+
+    path: str
+    changed: bool
+
+
+def _restart_after_catalog_install(ZOSAPI, application):
+    """Restart standalone OpticStudio so no prior AGF/BGF state is cached."""
+    _log_startup(
+        "Bundled glass catalog changed; restarting OpticStudio before model creation")
+    disconnect(application)
+    last_error = None
+    for attempt in range(1, CATALOG_RESTART_ATTEMPTS + 1):
+        # Give the standalone licence seat progressively longer to return
+        # before another application requests it.
+        time.sleep(CATALOG_RESTART_DELAY_SECONDS * attempt)
+        try:
+            replacement, replacement_system, mode = _open_validated_application(
+                ZOSAPI, "catalog-install restart failure")
+        except Exception as error:  # noqa: BLE001 - retry licence release.
+            last_error = error
+            if attempt < CATALOG_RESTART_ATTEMPTS:
+                _log_startup(
+                    f"Catalog-install restart attempt {attempt} failed; retrying: "
+                    f"{error!r}")
+            continue
+        _log_startup(
+            f"Reconnected to OpticStudio ({mode}) after catalog install")
+        return replacement, replacement_system
+    raise RuntimeError(
+        "Could not restart OpticStudio after installing the bundled glass "
+        f"catalog in {CATALOG_RESTART_ATTEMPTS} attempts.") from last_error
+
+
+def _find_zemax_glasscat_folder(application):
+    """Return the active Zemax Glasscat folder for this application."""
+    for env_var in GLASS_CATALOG_INSTALL_ENV_VARS:
+        value = os.environ.get(env_var)
+        if value:
+            return os.path.normpath(value)
+
+    samples_directory = getattr(application, "SamplesDir", None)
+    if samples_directory:
+        data_directory = os.path.dirname(
+            os.path.normpath(str(samples_directory)))
+        return os.path.join(data_directory, "Glasscat")
+
+    return os.path.join(str(Path.home()), "Documents", "Zemax", "Glasscat")
+
+
+def _glass_names_in_catalog(catalog_path):
+    """Return normalized material names declared by AGF ``NM`` records."""
+    names = set()
+    with open(catalog_path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            fields = line.split()
+            if len(fields) >= 2 and fields[0].upper() == "NM":
+                names.add(fields[1].casefold())
+    return names
+
+
+def _publish_changed_glass_catalog(source_path, target_path):
+    """Atomically publish an AGF after invalidating its compiled BGF cache."""
+    target_directory = os.path.dirname(target_path)
+    temporary_path = None
+    try:
+        file_descriptor, temporary_path = tempfile.mkstemp(
+            prefix=f".{os.path.basename(target_path)}.",
+            suffix=".tmp",
+            dir=target_directory,
+        )
+        os.close(file_descriptor)
+        shutil.copy2(source_path, temporary_path)
+        if not filecmp.cmp(source_path, temporary_path, shallow=False):
+            raise IOError(
+                "Staged glass catalog differs from the exported bundle: "
+                f"{temporary_path!r}.")
+
+        # Invalidate the compiled cache before publishing the new AGF. If the
+        # process stops between these operations, the next run sees either the
+        # old AGF without a cache or the complete new AGF.
+        binary_cache = os.path.splitext(target_path)[0] + ".BGF"
+        if os.path.isfile(binary_cache):
+            os.remove(binary_cache)
+            print(f"Removed stale glass catalog cache: {binary_cache}")
+        os.replace(temporary_path, target_path)
+        temporary_path = None
+        os.utime(target_path, None)
+    finally:
+        if temporary_path is not None and os.path.isfile(temporary_path):
+            os.remove(temporary_path)
+
+
+def _install_glass_catalog(source_directory, glass_catalog, application,
+                           required_materials=()):
+    """Install and byte-verify the exact AGF shipped in this export bundle."""
+    if not glass_catalog:
+        return None
+
+    catalog_file = str(glass_catalog)
+    if not catalog_file.upper().endswith(".AGF"):
+        catalog_file += ".AGF"
+    source_path = os.path.abspath(
+        os.path.join(source_directory, catalog_file))
+    if not os.path.isfile(source_path):
+        raise FileNotFoundError(
+            f"Could not find glass catalog {catalog_file!r} next to the "
+            f"prescription in {source_directory!r}.")
+
+    available_materials = _glass_names_in_catalog(source_path)
+    missing_materials = [
+        str(material) for material in required_materials
+        if str(material).casefold() not in available_materials
+    ]
+    if missing_materials:
+        raise RuntimeError(
+            f"Bundled glass catalog {catalog_file!r} does not define required "
+            f"material(s): {', '.join(missing_materials)}. The prescription "
+            "and AGF files came from different exports.")
+
+    target_directory = _find_zemax_glasscat_folder(application)
+    os.makedirs(target_directory, exist_ok=True)
+    target_path = os.path.join(target_directory, os.path.basename(catalog_file))
+    catalog_changed = not (
+        os.path.isfile(target_path)
+        and filecmp.cmp(source_path, target_path, shallow=False)
+    )
+    if catalog_changed:
+        _publish_changed_glass_catalog(source_path, target_path)
+    if not filecmp.cmp(source_path, target_path, shallow=False):
+        raise IOError(
+            "Installed glass catalog differs from the exported bundle: "
+            f"{target_path!r}.")
+    print(f"Installed exact glass catalog to {target_path}")
+    return GlassCatalogInstall(target_path, catalog_changed)
 
 
 def _candidate_coating_folders():
@@ -504,6 +674,18 @@ SOURCE_LAYOUT_RAYS_PARAMETER = "Par1"
 SOURCE_ANALYSIS_RAYS_PARAMETER = "Par2"
 SOURCE_POWER_PARAMETER = "Par3"
 SOURCE_WAVENUMBER_PARAMETER = "Par4"
+SOURCE_PARAMETER_ATTRIBUTES = {
+    SOURCE_LAYOUT_RAYS_PARAMETER: ("NumberOfLayoutRays",),
+    SOURCE_ANALYSIS_RAYS_PARAMETER: ("NumberOfAnalysisRays",),
+    SOURCE_POWER_PARAMETER: ("Power", "SourcePower", "SourcePowerW"),
+    SOURCE_WAVENUMBER_PARAMETER: ("WaveNumber", "Wavenumber"),
+}
+SOURCE_PARAMETER_CELL_ATTRIBUTES = {
+    SOURCE_LAYOUT_RAYS_PARAMETER: "NumberOfLayoutRaysCell",
+    SOURCE_ANALYSIS_RAYS_PARAMETER: "NumberOfAnalysisRaysCell",
+    SOURCE_POWER_PARAMETER: "PowerCell",
+    SOURCE_WAVENUMBER_PARAMETER: "WaveNumberCell",
+}
 
 
 class SourceSettings(NamedTuple):
@@ -632,7 +814,7 @@ def source_settings(data, label):
 
 
 def _nce_parameter_cells(nce_object, ZOSAPI, column_name):
-    """Return row-index and enum routes for one NCE parameter cell."""
+    """Return official enum and legacy row-index routes for one NCE cell."""
     try:
         if not column_name.startswith("Par"):
             raise ValueError
@@ -645,25 +827,25 @@ def _nce_parameter_cells(nce_object, ZOSAPI, column_name):
     cells = []
     errors = []
     try:
-        cells.append((
-            f"GetCellAt({NCE_PARAMETER_CELL_OFFSET + parameter_number})",
-            nce_object.GetCellAt(NCE_PARAMETER_CELL_OFFSET + parameter_number),
-        ))
-    except Exception as error:  # noqa: BLE001 - enum route may still work.
-        errors.append(f"GetCellAt: {error!r}")
-    try:
         column = getattr(ZOSAPI.Editors.NCE.ObjectColumn, column_name)
         cells.append((
             f"GetObjectCell(ObjectColumn.{column_name})",
             nce_object.GetObjectCell(column),
         ))
-    except Exception as error:  # noqa: BLE001 - report both routes together.
+    except Exception as error:  # noqa: BLE001 - legacy route may still work.
         errors.append(f"GetObjectCell: {error!r}")
+    try:
+        cells.append((
+            f"GetCellAt({NCE_PARAMETER_CELL_OFFSET + parameter_number})",
+            nce_object.GetCellAt(NCE_PARAMETER_CELL_OFFSET + parameter_number),
+        ))
+    except Exception as error:  # noqa: BLE001 - report both routes together.
+        errors.append(f"GetCellAt: {error!r}")
     return cells, errors
 
 
 def read_nce_parameter(nce_object, ZOSAPI, column_name, integer=False):
-    """Read one NCE parameter, preferring the row-level cell API."""
+    """Read one NCE parameter through its documented editor column."""
     attribute = "IntegerValue" if integer else "DoubleValue"
     cells, errors = _nce_parameter_cells(nce_object, ZOSAPI, column_name)
     for route, cell in cells:
@@ -698,6 +880,190 @@ def set_nce_parameter(nce_object, ZOSAPI, column_name, value, integer=False):
     raise RuntimeError(
         f"Could not set source parameter {column_name} through {attribute}; "
         + "; ".join(errors or ["no cell route is available"]))
+
+
+def _coerce_source_parameter(value, integer):
+    """Convert one typed or cell source value to a plain Python number."""
+    return int(value) if integer else float(value)
+
+
+def _source_parameter_matches(observed, expected, integer):
+    """Compare source readback without relying on Python.NET equality."""
+    try:
+        observed_value = _coerce_source_parameter(observed, integer)
+        expected_value = _coerce_source_parameter(expected, integer)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if integer:
+        return observed_value == expected_value
+    return math.isclose(
+        observed_value, expected_value, rel_tol=1.0e-12, abs_tol=1.0e-12)
+
+
+def _source_parameter_repr(value, integer):
+    """Format a possibly invalid Python.NET readback for diagnostics."""
+    try:
+        return repr(_coerce_source_parameter(value, integer))
+    except (TypeError, ValueError, OverflowError):
+        return repr(value)
+
+
+def _typed_source_parameter_readbacks(nce_object, column_name, integer):
+    """Yield semantic source-property values exposed by ObjectData."""
+    object_data = get_object_data_implementation(nce_object)
+    if object_data is None:
+        return [], ["concrete ObjectData is unavailable"]
+
+    readbacks = []
+    errors = []
+    for attribute in SOURCE_PARAMETER_ATTRIBUTES.get(column_name, ()):
+        try:
+            observed = getattr(object_data, attribute)
+            readbacks.append((
+                f"ObjectData.{attribute}",
+                _coerce_source_parameter(observed, integer),
+            ))
+        except AttributeError:
+            continue
+        except Exception as error:  # noqa: BLE001 - try the other spelling.
+            errors.append(f"ObjectData.{attribute}: {error!r}")
+    if not readbacks and not errors:
+        errors.append(
+            f"ObjectData exposes none of "
+            f"{SOURCE_PARAMETER_ATTRIBUTES.get(column_name, ())!r}")
+    return readbacks, errors
+
+
+def read_source_parameter(nce_object, ZOSAPI, column_name, integer=False):
+    """Read a source parameter by semantic property, with a cell fallback."""
+    if column_name not in SOURCE_PARAMETER_ATTRIBUTES:
+        raise ValueError(f"Unknown source parameter {column_name!r}.")
+    readbacks, errors = _typed_source_parameter_readbacks(
+        nce_object, column_name, integer)
+    if readbacks:
+        return readbacks[0][1]
+    try:
+        return read_nce_parameter(
+            nce_object, ZOSAPI, column_name, integer=integer)
+    except Exception as error:  # noqa: BLE001 - combine both API diagnostics.
+        errors.append(f"NCE cell: {error}")
+    raise RuntimeError(
+        f"Could not read semantic source parameter {column_name}; "
+        + "; ".join(errors))
+
+
+def set_source_parameter(nce_object, ZOSAPI, column_name, value,
+                         integer=False):
+    """Set and semantically verify one Source object parameter.
+
+    A cell-wrapper readback alone does not prove that a write changed the live
+    source. Prefer the typed ``IObjectSources`` property and, after every cell
+    fallback, require the corresponding typed property to reflect the value.
+    """
+    if column_name not in SOURCE_PARAMETER_ATTRIBUTES:
+        raise ValueError(f"Unknown source parameter {column_name!r}.")
+    expected_value = _coerce_source_parameter(value, integer)
+    errors = []
+    object_data = get_object_data_implementation(nce_object)
+
+    if object_data is not None:
+        for attribute in SOURCE_PARAMETER_ATTRIBUTES[column_name]:
+            try:
+                getattr(object_data, attribute)
+            except AttributeError:
+                continue
+            except Exception as error:  # noqa: BLE001 - try another spelling.
+                errors.append(f"ObjectData.{attribute} lookup: {error!r}")
+                continue
+            try:
+                setattr(object_data, attribute, expected_value)
+                observed = getattr(object_data, attribute)
+            except Exception as error:  # noqa: BLE001 - cells may still work.
+                errors.append(f"ObjectData.{attribute}: {error!r}")
+                continue
+            if _source_parameter_matches(observed, expected_value, integer):
+                return f"ObjectData.{attribute}"
+            errors.append(
+                f"ObjectData.{attribute}: requested {expected_value!r}, "
+                f"read back {_source_parameter_repr(observed, integer)}")
+    else:
+        errors.append("concrete ObjectData is unavailable")
+
+    attribute = "IntegerValue" if integer else "DoubleValue"
+    if object_data is not None:
+        cell_attribute = SOURCE_PARAMETER_CELL_ATTRIBUTES[column_name]
+        try:
+            typed_cell = getattr(object_data, cell_attribute)
+            setattr(typed_cell, attribute, expected_value)
+            cell_observed = getattr(typed_cell, attribute)
+            semantic_readbacks, semantic_errors = (
+                _typed_source_parameter_readbacks(
+                    nce_object, column_name, integer))
+            errors.extend(
+                f"after ObjectData.{cell_attribute}: {error}"
+                for error in semantic_errors)
+            if not _source_parameter_matches(
+                    cell_observed, expected_value, integer):
+                errors.append(
+                    f"ObjectData.{cell_attribute}.{attribute}: requested "
+                    f"{expected_value!r}, read back "
+                    f"{_source_parameter_repr(cell_observed, integer)}")
+            elif not semantic_readbacks or any(
+                _source_parameter_matches(observed, expected_value, integer)
+                for _route, observed in semantic_readbacks
+            ):
+                return f"ObjectData.{cell_attribute}"
+            else:
+                observed_text = ", ".join(
+                    f"{route}={observed!r}"
+                    for route, observed in semantic_readbacks)
+                errors.append(
+                    f"ObjectData.{cell_attribute}.{attribute} changed, but "
+                    f"semantic source readback remained {observed_text}")
+        except AttributeError:
+            pass
+        except Exception as error:  # noqa: BLE001 - row cells may still work.
+            errors.append(f"ObjectData.{cell_attribute}: {error!r}")
+
+    cells, cell_errors = _nce_parameter_cells(nce_object, ZOSAPI, column_name)
+    errors.extend(cell_errors)
+    for route, cell in cells:
+        try:
+            setattr(cell, attribute, expected_value)
+            cell_observed = getattr(cell, attribute)
+        except Exception as error:  # noqa: BLE001 - try the next route.
+            errors.append(f"{route}.{attribute}: {error!r}")
+            continue
+        if not _source_parameter_matches(
+                cell_observed, expected_value, integer):
+            errors.append(
+                f"{route}.{attribute}: requested {expected_value!r}, "
+                f"read back {_source_parameter_repr(cell_observed, integer)}")
+            continue
+
+        semantic_readbacks, semantic_errors = _typed_source_parameter_readbacks(
+            nce_object, column_name, integer)
+        errors.extend(f"after {route}: {error}" for error in semantic_errors)
+        if semantic_readbacks:
+            matching = [
+                semantic_route
+                for semantic_route, observed in semantic_readbacks
+                if _source_parameter_matches(observed, expected_value, integer)
+            ]
+            if matching:
+                return f"{route} verified by {matching[0]}"
+            observed_text = ", ".join(
+                f"{semantic_route}={observed!r}"
+                for semantic_route, observed in semantic_readbacks)
+            errors.append(
+                f"{route}.{attribute} changed, but semantic source readback "
+                f"remained {observed_text}")
+            continue
+        return route
+
+    raise RuntimeError(
+        f"Could not set semantic source parameter {column_name} to "
+        f"{expected_value!r}; " + "; ".join(errors))
 
 
 def _available_attribute_names(target):
@@ -983,6 +1349,11 @@ COATING_INSTALL_ENV_VARS = (
     "ZEMAX_COATING_DIR",
     "ZOSAPI_COATINGS_DIR",
 )
+GLASS_CATALOG_INSTALL_ENV_VARS = (
+    "APOLLO14_ZEMAX_GLASSCAT_DIR",
+    "ZEMAX_GLASSCAT_DIR",
+    "ZOSAPI_GLASSCAT_DIR",
+)
 POLYGON_OBJECT_INSTALL_ENV_VARS = (
     "APOLLO14_ZEMAX_POLYGON_OBJECTS_DIR",
     "ZEMAX_POLYGON_OBJECTS_DIR",
@@ -1128,25 +1499,34 @@ def _visible_face_coating(face_coatings):
 
 def _apply_system_settings(ZOSAPI, system, settings):
     """Apply the system-wide settings from the prescription."""
-    configure("lens units → millimetres", lambda: setattr(
-        system.SystemData.Units, "LensUnits",
-        resolve_enum(ZOSAPI.SystemData.ZemaxSystemUnits, ["Millimeters"],
-                     "lens unit")))
+    millimeters = resolve_enum(
+        ZOSAPI.SystemData.ZemaxSystemUnits, ["Millimeters"], "lens unit")
+    try:
+        system.SystemData.Units.LensUnits = millimeters
+    except Exception as error:  # noqa: BLE001 - required physical setting.
+        raise RuntimeError(
+            f"Could not set required lens units to millimetres: {error!r}.") from error
 
     glass_catalog = settings.get("glass_catalog")
     if glass_catalog:
-        configure(
-            f"add glass catalog {glass_catalog}",
-            lambda: system.SystemData.MaterialCatalogs.AddCatalog(glass_catalog))
+        _add_required_glass_catalog(system, glass_catalog)
 
     coating_file = settings.get("coating_file")
     if coating_file:
         print(f"Selected coating file: {coating_file}")
-        def apply_coating_file():
+        try:
             system.SystemData.Files.CoatingFile = coating_file
             system.SystemData.Files.ReloadFiles()
-
-        configure(f"select coating file {coating_file}", apply_coating_file)
+            observed_coating_file = str(system.SystemData.Files.CoatingFile)
+        except Exception as error:  # noqa: BLE001 - required physical setting.
+            raise RuntimeError(
+                f"Could not select required coating file {coating_file!r}: "
+                f"{error!r}.") from error
+        if os.path.basename(observed_coating_file).casefold() != (
+                os.path.basename(str(coating_file)).casefold()):
+            raise RuntimeError(
+                f"Required coating file assignment did not persist; requested "
+                f"{coating_file!r}, read back {observed_coating_file!r}.")
 
     def apply_wavelengths():
         wavelength_data = system.SystemData.Wavelengths
@@ -1164,7 +1544,11 @@ def _apply_system_settings(ZOSAPI, system, settings):
             wavelength_data.AddWavelength(
                 wavelengths[wavelength_index], weights[wavelength_index])
 
-    configure("system wavelengths", apply_wavelengths)
+    try:
+        apply_wavelengths()
+    except Exception as error:  # noqa: BLE001 - required physical setting.
+        raise RuntimeError(
+            f"Could not apply required system wavelengths: {error!r}.") from error
 
     def apply_nonsequential_limits():
         nonsequential = system.SystemData.NonSequentialData
@@ -1198,11 +1582,54 @@ def _apply_system_settings(ZOSAPI, system, settings):
             settings["min_absolute_intensity"],
             "Minimum Absolute Ray Intensity")
 
-    configure(
-        "ray-splitting limits (max segments / intersections / nested objects / "
-        "minimum relative / minimum absolute intensity) — a cascade of partial "
-        "mirrors needs these well above stock",
-        apply_nonsequential_limits)
+    try:
+        apply_nonsequential_limits()
+    except Exception as error:  # noqa: BLE001 - required trace limits.
+        raise RuntimeError(
+            "Could not apply required non-sequential ray-trace limits: "
+            f"{error!r}.") from error
+
+
+def _add_required_glass_catalog(system, glass_catalog):
+    """Add the bundle catalog and stop if OpticStudio rejects it."""
+    catalogs = system.SystemData.MaterialCatalogs
+    catalog_key = os.path.splitext(os.path.basename(str(glass_catalog)))[0]
+    try:
+        available = [
+            os.path.splitext(os.path.basename(str(name)))[0].casefold()
+            for name in catalogs.GetAvailableCatalogs()
+        ]
+    except Exception as error:  # noqa: BLE001 - required official API.
+        raise RuntimeError(
+            "Could not query OpticStudio's available glass catalogs after "
+            f"installing {catalog_key!r}: {error!r}.") from error
+    if catalog_key.casefold() not in available:
+        raise RuntimeError(
+            f"OpticStudio did not discover required glass catalog "
+            f"{catalog_key!r} after its bundled AGF was installed. Available "
+            f"catalogs include: {', '.join(sorted(available)[:30])}.")
+    try:
+        result = catalogs.AddCatalog(catalog_key)
+    except Exception as error:  # noqa: BLE001 - preserve ZOS-API diagnostic.
+        raise RuntimeError(
+            f"OpticStudio could not add required glass catalog "
+            f"{glass_catalog!r}: {error!r}. The exact bundled AGF was installed "
+            "before model creation.") from error
+    try:
+        in_use = bool(catalogs.IsCatalogInUse(catalog_key))
+    except Exception as error:  # noqa: BLE001 - required official API.
+        raise RuntimeError(
+            f"Could not verify required glass catalog {catalog_key!r}: "
+            f"{error!r}.") from error
+    if not bool(result) and not in_use:
+        raise RuntimeError(
+            f"OpticStudio rejected required glass catalog {catalog_key!r} "
+            "after the exact bundled AGF was installed.")
+    if not in_use:
+        raise RuntimeError(
+            f"OpticStudio did not retain required glass catalog "
+            f"{catalog_key!r} after AddCatalog returned {result!r}.")
+    print(f"Added and verified required glass catalog: {catalog_key}")
 
 
 def _prime_nsc_system_defaults(system):
@@ -1381,33 +1808,58 @@ def _print_build_result(output_path):
 
 def build(prescription_path, output_path):
     ZOSAPI, application, system = connect()
-    nce_types = ZOSAPI.Editors.NCE
-    prescription, prescription_directory = _load_prescription(prescription_path)
-    settings = prescription["system"]
-    print("Loaded prescription:")
-    print(f"  source: {prescription_path}")
-    print(f"  objects: {len(prescription['objects'])}")
-    print(f"  wavelengths_um: {settings.get('wavelengths_um')}")
-    print(f"  coating_file: {settings.get('coating_file')!r}")
-    _print_mirror_coating_plan(prescription)
-    _install_coating_file(prescription_directory, settings.get("coating_file"))
-    _install_polygon_files(
-        prescription_directory, prescription["objects"], application)
+    try:
+        nce_types = ZOSAPI.Editors.NCE
+        prescription, prescription_directory = _load_prescription(
+            prescription_path)
+        settings = prescription["system"]
+        print("Loaded prescription:")
+        print(f"  source: {prescription_path}")
+        print(f"  objects: {len(prescription['objects'])}")
+        print(f"  wavelengths_um: {settings.get('wavelengths_um')}")
+        print(f"  coating_file: {settings.get('coating_file')!r}")
+        _print_mirror_coating_plan(prescription)
+        catalog_install = _install_glass_catalog(
+            prescription_directory, settings.get("glass_catalog"), application,
+            settings.get("glass_catalog_materials", ()))
+        _install_coating_file(
+            prescription_directory, settings.get("coating_file"))
+        _install_polygon_files(
+            prescription_directory, prescription["objects"], application)
 
-    system.New(False)
-    system.MakeNonSequential()
+        if catalog_install is not None and catalog_install.changed:
+            previous_application = application
+            # The restart helper owns and closes the previous application.
+            # Clear our reference first so the outer finally block closes only
+            # a successfully returned replacement.
+            application = None
+            application, system = _restart_after_catalog_install(
+                ZOSAPI, previous_application)
 
-    _apply_system_settings(ZOSAPI, system, settings)
-    _prime_nsc_system_defaults(system)
-    _prime_ray_trace_defaults(system)
-    _prime_nsc3d_layout_defaults(ZOSAPI, system)
-    editor = system.NCE
-    _populate_objects(ZOSAPI, nce_types, editor, prescription["objects"],
-                      prescription_directory)
+        system.New(False)
+        system.MakeNonSequential()
 
-    system.SaveAs(output_path)
-    _print_build_result(output_path)
-    disconnect(application)
+        _apply_system_settings(ZOSAPI, system, settings)
+        _prime_nsc_system_defaults(system)
+        _prime_ray_trace_defaults(system)
+        _prime_nsc3d_layout_defaults(ZOSAPI, system)
+        editor = system.NCE
+        _populate_objects(ZOSAPI, nce_types, editor, prescription["objects"],
+                          prescription_directory)
+
+        system.SaveAs(output_path)
+        _print_build_result(output_path)
+    finally:
+        if application is not None:
+            active_error = sys.exc_info()[0] is not None
+            try:
+                disconnect(application)
+            except Exception as close_error:  # noqa: BLE001
+                if not active_error:
+                    raise
+                _log_startup(
+                    "Could not close OpticStudio while handling another "
+                    f"failure: {close_error!r}")
 
 
 def _apply_object(ZOSAPI, nce_types, nce_object, entry, base_directory):
@@ -1420,6 +1872,8 @@ def _apply_object(ZOSAPI, nce_types, nce_object, entry, base_directory):
         f"face_coatings={entry.get('face_coatings', {})!r}")
     if entry.get("material"):
         print(f"  material: {entry['material']}")
+    elif entry["type"] == "detector_rectangle" and "material" in entry:
+        print("  material: <blank (transparent)>")
     if entry.get("inside_of"):
         print(f"  inside_of: {entry['inside_of']}")
     if entry.get("data"):
@@ -1480,7 +1934,7 @@ def _set_polygon_file_on_type_settings(type_settings, polygon_file, comment):
 
 def _set_polygon_file_on_object_data(targets, polygon_file, comment):
     """Try the polygon file on the object data after type settings fail."""
-    set_first_available(
+    set_required_attribute(
         targets,
         POLYGON_FILE_ATTRIBUTE_CANDIDATES,
         polygon_file, f"{comment}: polygon file")
@@ -1496,25 +1950,41 @@ def _apply_object_pose(nce_object, entry, comment):
     """Apply position and tilt for one non-sequential object."""
     position = entry["position"]
     tilt = entry["tilt_deg"]
-    configure(
-        f"{comment}: position/tilt",
-        lambda: _set_attributes(
-            nce_object,
-            dict(zip(POSITION_ATTRIBUTE_NAMES + TILT_ATTRIBUTE_NAMES,
-                     position + tilt)),
-        ))
+    assignments = dict(zip(
+        POSITION_ATTRIBUTE_NAMES + TILT_ATTRIBUTE_NAMES, position + tilt))
+    for attribute, expected in assignments.items():
+        try:
+            setattr(nce_object, attribute, expected)
+            observed = float(getattr(nce_object, attribute))
+        except Exception as error:  # noqa: BLE001 - required geometry state.
+            raise RuntimeError(
+                f"{comment}: could not assign required {attribute}={expected!r}: "
+                f"{error!r}.") from error
+        if not math.isclose(
+                observed, float(expected), rel_tol=1.0e-12, abs_tol=1.0e-9):
+            raise RuntimeError(
+                f"{comment}: {attribute} assignment did not persist; requested "
+                f"{expected!r}, read back {observed!r}.")
 
 
 def _apply_object_metadata(nce_types, nce_object, object_data, entry, comment):
     """Apply material, visibility, and type-specific data fields."""
-    if entry.get("material"):
-        configure(f"{comment}: material {entry['material']}",
-                  lambda: setattr(nce_object, "Material", entry["material"]))
+    material = entry.get("material")
+    # A blank Detector Rectangle material means transparent in OpticStudio.
+    # Assign it explicitly after ChangeType: skipping the empty string can
+    # retain the object's default material and make an upstream detector absorb
+    # every ray before a downstream detector can record it.
+    assign_material = bool(material) or (
+        entry["type"] == "detector_rectangle" and "material" in entry)
+    if assign_material:
+        material_label = material or "<blank (transparent)>"
+        _set_required_material(
+            nce_object, material, comment, material_label)
 
     if entry.get("inside_of"):
-        set_first_available([nce_object], ["InsideOf", "InsideOfObject",
-                                           "InsideOfThisObject"],
-                            entry["inside_of"], f"{comment}: inside-of")
+        set_required_attribute(
+            [nce_object], ["InsideOf", "InsideOfObject", "InsideOfThisObject"],
+            entry["inside_of"], f"{comment}: inside-of")
 
     data = entry.get("data", {})
     targets = [object_data, nce_object] if object_data is not None else [nce_object]
@@ -1523,19 +1993,35 @@ def _apply_object_metadata(nce_types, nce_object, object_data, entry, comment):
                                               comment)
 
 
+def _set_required_material(nce_object, material, comment, material_label):
+    """Set and verify material state that changes the physical ray trace."""
+    try:
+        nce_object.Material = material
+        observed = nce_object.Material
+    except Exception as error:  # noqa: BLE001 - expose Python.NET details.
+        raise RuntimeError(
+            f"{comment}: could not assign required material "
+            f"{material_label}: {error!r}.") from error
+
+    expected_text = "" if material is None else str(material).strip()
+    observed_text = "" if observed is None else str(observed).strip()
+    if observed_text.casefold() != expected_text.casefold():
+        raise RuntimeError(
+            f"{comment}: material assignment did not persist; "
+            f"requested {material_label}, read back {observed_text!r}.")
+    print(f"  verified material: {material_label}")
+
+
 def _apply_object_visibility_and_ray_behavior(nce_types, nce_object, entry,
                                               comment):
     """Apply the Boolean-parent hiding and ray-ignore flags when requested."""
     if entry.get("ignore_rays"):
-        def ignore_rays():
-            always = resolve_enum(
-                nce_types.RaysIgnoreObjectType, ["Always"],
-                f"rays-ignore policy for {comment}")
-            set_first_available(
-                [nce_object], ["RaysIgnoreObject"], always,
-                f"{comment}: rays-ignore object")
-
-        configure(f"{comment}: rays-ignore Always", ignore_rays)
+        always = resolve_enum(
+            nce_types.RaysIgnoreObjectType, ["Always"],
+            f"rays-ignore policy for {comment}")
+        set_required_attribute(
+            [nce_object], ["RaysIgnoreObject"], always,
+            f"{comment}: rays-ignore object")
 
     if entry.get("do_not_draw"):
         set_first_available(
@@ -1582,33 +2068,33 @@ def _apply_object_data(targets, object_type, data, comment):
 def _apply_half_widths(targets, data, comment):
     """Apply rectangular half-widths using the least version-sensitive names."""
     if "half_width_x" in data:
-        set_first_available(targets, ["XHalfWidth", "XHalfWidth1",
-                                      "HalfWidthX", "XHalfWidth_mm"],
-                            data["half_width_x"], f"{comment}: X half width")
-        set_first_available(targets, ["YHalfWidth", "YHalfWidth1",
-                                      "HalfWidthY", "YHalfWidth_mm"],
-                            data["half_width_y"], f"{comment}: Y half width")
+        set_required_attribute(targets, ["XHalfWidth", "XHalfWidth1",
+                                         "HalfWidthX", "XHalfWidth_mm"],
+                               data["half_width_x"], f"{comment}: X half width")
+        set_required_attribute(targets, ["YHalfWidth", "YHalfWidth1",
+                                         "HalfWidthY", "YHalfWidth_mm"],
+                               data["half_width_y"], f"{comment}: Y half width")
 
 
 def _apply_rectangular_volume_dimensions(targets, data, comment):
     """Apply rectangular-volume dimensions through the usual object data."""
-    set_first_available(targets,
+    set_required_attribute(targets,
                         ["X1HalfWidth", "X1HalfWidth1", "XHalfWidth1",
                          "HalfWidthX1", "X1HalfWidth_mm"],
                         data["x1_half_width"], f"{comment}: X1 half width")
-    set_first_available(targets,
+    set_required_attribute(targets,
                         ["Y1HalfWidth", "Y1HalfWidth1", "YHalfWidth1",
                          "HalfWidthY1", "Y1HalfWidth_mm"],
                         data["y1_half_width"], f"{comment}: Y1 half width")
-    set_first_available(targets,
+    set_required_attribute(targets,
                         ["ZLength", "ZLength1", "LengthZ", "Thickness",
                          "ZLength_mm"],
                         data["z_length"], f"{comment}: Z length")
-    set_first_available(targets,
+    set_required_attribute(targets,
                         ["X2HalfWidth", "X2HalfWidth1", "XHalfWidth2",
                          "HalfWidthX2", "X2HalfWidth_mm"],
                         data["x2_half_width"], f"{comment}: X2 half width")
-    set_first_available(targets,
+    set_required_attribute(targets,
                         ["Y2HalfWidth", "Y2HalfWidth1", "YHalfWidth2",
                          "HalfWidthY2", "Y2HalfWidth_mm"],
                         data["y2_half_width"], f"{comment}: Y2 half width")
@@ -1616,30 +2102,30 @@ def _apply_rectangular_volume_dimensions(targets, data, comment):
 
 def _apply_boolean_native_operands(targets, data, comment):
     """Point a Boolean Native row at its preceding A and B parent objects."""
-    set_first_available(targets, ["ObjectA"], int(data["object_a"]),
-                        f"{comment}: Boolean Native object A")
-    set_first_available(targets, ["ObjectB"], int(data["object_b"]),
-                        f"{comment}: Boolean Native object B")
+    set_required_attribute(targets, ["ObjectA"], int(data["object_a"]),
+                           f"{comment}: Boolean Native object A")
+    set_required_attribute(targets, ["ObjectB"], int(data["object_b"]),
+                           f"{comment}: Boolean Native object B")
 
 
 def _apply_detector_pixels(targets, data, comment):
     """Apply detector pixel counts."""
-    set_first_available(targets, DETECTOR_PIXEL_ATTRIBUTE_CANDIDATES["x"],
-                        data["pixels_x"], f"{comment}: X pixels")
-    set_first_available(targets, DETECTOR_PIXEL_ATTRIBUTE_CANDIDATES["y"],
-                        data["pixels_y"], f"{comment}: Y pixels")
+    set_required_attribute(targets, DETECTOR_PIXEL_ATTRIBUTE_CANDIDATES["x"],
+                           data["pixels_x"], f"{comment}: X pixels")
+    set_required_attribute(targets, DETECTOR_PIXEL_ATTRIBUTE_CANDIDATES["y"],
+                           data["pixels_y"], f"{comment}: Y pixels")
 
 
 def _apply_source_angles(targets, data, comment):
     """Apply the source-type-specific angular settings."""
     if abs(float(data["half_angle_x"])) > 1e-12:
-        set_first_available(targets,
-                            SOURCE_HALF_ANGLE_ATTRIBUTE_CANDIDATES["x"],
-                            data["half_angle_x"], f"{comment}: X half angle")
+        set_required_attribute(targets,
+                               SOURCE_HALF_ANGLE_ATTRIBUTE_CANDIDATES["x"],
+                               data["half_angle_x"], f"{comment}: X half angle")
     if abs(float(data["half_angle_y"])) > 1e-12:
-        set_first_available(targets,
-                            SOURCE_HALF_ANGLE_ATTRIBUTE_CANDIDATES["y"],
-                            data["half_angle_y"], f"{comment}: Y half angle")
+        set_required_attribute(targets,
+                               SOURCE_HALF_ANGLE_ATTRIBUTE_CANDIDATES["y"],
+                               data["half_angle_y"], f"{comment}: Y half angle")
 
 
 def _set_source_common_parameters(nce_object, ZOSAPI, data, comment):
@@ -1652,13 +2138,13 @@ def _set_source_common_parameters(nce_object, ZOSAPI, data, comment):
     """
     try:
         settings = source_settings(data, comment)
-        set_nce_parameter(
+        set_source_parameter(
             nce_object, ZOSAPI, SOURCE_LAYOUT_RAYS_PARAMETER,
             settings.layout_rays, integer=True)
-        set_nce_parameter(
+        set_source_parameter(
             nce_object, ZOSAPI, SOURCE_ANALYSIS_RAYS_PARAMETER,
             settings.initial_analysis_rays, integer=True)
-        set_nce_parameter(
+        set_source_parameter(
             nce_object, ZOSAPI, SOURCE_POWER_PARAMETER, settings.stored_power)
     except Exception as error:  # noqa: BLE001
         raise RuntimeError(
@@ -1671,8 +2157,12 @@ def _apply_coating(nce_object, coating_name, face_number, comment):
     def assign():
         _set_coating_on_object(nce_object, face_number, coating_name)
 
-    configure(f"{comment}: coating {coating_name} on face {face_number}",
-              assign)
+    try:
+        assign()
+    except Exception as error:  # noqa: BLE001 - required optical state.
+        raise RuntimeError(
+            f"{comment}: could not assign required coating {coating_name!r} "
+            f"on face {face_number}: {error!r}.") from error
 
 
 def _set_coating_on_object(nce_object, face_number, coating_name):
@@ -1681,11 +2171,14 @@ def _set_coating_on_object(nce_object, face_number, coating_name):
         return
     if set_first_available([nce_object], COATING_ATTRIBUTE_CANDIDATES,
                            coating_name, "direct coating"):
-        _log_coating_readback(
-            nce_object, coating_name, "direct object coating", indent="  ")
-        return
-    _log_coating_readback(nce_object, coating_name,
-                          "direct object coating", indent="  ")
+        if _log_coating_readback(
+                nce_object, coating_name, "direct object coating", indent="  "):
+            return
+    _log_coating_readback(
+        nce_object, coating_name, "direct object coating", indent="  ")
+    raise RuntimeError(
+        f"No coating API route retained {coating_name!r} on face "
+        f"{face_number}.")
 
 
 def _set_coating_via_face_data(nce_object, face_number, coating_name):
@@ -1719,10 +2212,9 @@ def _set_coating_via_face_data(nce_object, face_number, coating_name):
         _dump_member_inventory(f"face {face_number} coating target", face_data)
     if set_first_available([face_data], COATING_ATTRIBUTE_CANDIDATES,
                            coating_name, f"face {face_number} coating"):
-        _log_coating_readback(
+        return _log_coating_readback(
             face_data, coating_name, f"face {face_number} coating",
             indent="    ")
-        return True
 
     _log_coating_readback(
         face_data, coating_name, f"face {face_number} coating", indent="    ")
@@ -1737,14 +2229,20 @@ def _log_coating_readback(target, expected_coating, context, indent=""):
         print(f"{indent}{context} readback: no coating attribute found")
         if _should_dump_coatings():
             _dump_member_inventory(f"{context} readback target", target)
-        return
+        return False
 
     print(
         f"{indent}{context} readback: {attribute_name}={actual_value!r} "
         f"(expected {expected_coating!r})")
-    if actual_value in COATING_NONE_VALUES or actual_value != expected_coating:
+    matches = (
+        actual_value not in COATING_NONE_VALUES
+        and str(actual_value).strip().casefold()
+        == str(expected_coating).strip().casefold()
+    )
+    if not matches:
         if _should_dump_coatings():
             _dump_member_inventory(f"{context} readback target", target)
+    return matches
 
 
 def _read_first_available_value(target, candidates):

@@ -1,7 +1,14 @@
 import json
+from pathlib import Path
 
 import jax.numpy as jnp
+import numpy as np
+import pytest
+from atlas import Material
 
+from apollo14 import coating_materials
+from apollo14.coating_materials import schott_n_basf2
+from apollo14.elements.glass_block import GlassBlock
 from apollo14.projector import FovGrid, Projector
 from apollo14.spectral import ConstantCurve
 from apollo14.units import mm, nm
@@ -14,8 +21,11 @@ from helios.io import (
     _serialize_projector,
     _serialize_system,
     _to_list,
+    load_system_snapshot,
     save_optimization_report,
+    save_system_snapshot,
 )
+from helios.perseus_params import build_parametrized_perseus
 from helios.pupil_merit import PupilMeritConfig
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -127,6 +137,56 @@ def test_serialize_system_roundtrip_json():
     json_str = json.dumps(serialized)
     parsed = json.loads(json_str)
     assert len(parsed["elements"]) == len(system.elements)
+
+
+@pytest.mark.parametrize(
+    ("saved_name", "uses_csv"),
+    [(schott_n_basf2.name, True), ("Schott_N-BASF2", True), ("custom_glass", False)],
+)
+def test_snapshot_materials_use_registered_csv_before_saved_samples(
+    tmp_path, saved_name, uses_csv
+):
+    # Deliberately differs from N-BASF2 in both index and absorption.
+    saved_glass = Material.from_nk(
+        saved_name, [450.0, 550.0, 650.0], [1.5, 1.6, 1.7], [0.01, 0.02, 0.03]
+    )
+    system = build_parametrized_perseus(
+        CombinerParams.initial(num_mirrors=2), glass_material=saved_glass
+    )
+    projector = _make_projector()
+    fov_grid = FovGrid(projector.direction, 0.1, 0.1, num_x=2, num_y=2)
+    path = save_system_snapshot(
+        tmp_path,
+        system=system,
+        projector=projector,
+        fov_grid=fov_grid,
+        eyebox={
+            "center": [0.0, 0.0, 0.0],
+            "normal": [0.0, 0.0, 1.0],
+            "half_x": 4.0,
+            "half_y": 4.0,
+            "nx": 2,
+            "ny": 2,
+        },
+    )
+    original_snapshot = path.read_bytes()
+
+    restored = load_system_snapshot(path)
+    chassis = next(e for e in restored["system"].elements if isinstance(e, GlassBlock))
+    wavelengths_nm = np.array([460.0, 550.0, 630.0])
+    actual = chassis.material.compute_nk(wavelengths_nm * 1e-9)
+    if uses_csv:
+        csv_path = Path(coating_materials.__file__).parent / "data" / "schott_n_basf2.csv"
+        csv_data = np.loadtxt(csv_path)
+        expected = np.interp(wavelengths_nm, csv_data[:, 0], csv_data[:, 1])
+        assert chassis.material is schott_n_basf2
+    else:
+        expected = saved_glass.compute_nk(wavelengths_nm * 1e-9)
+        assert chassis.material.name == saved_name
+    np.testing.assert_allclose(actual, expected, rtol=1e-6)
+    assert all(face._block_material is chassis.material for face in chassis.faces)
+    assert path.read_bytes() == original_snapshot
+    assert restored["snapshot"] == json.loads(original_snapshot)
 
 
 # ── serialize_projector ────────────────────────────────────────────────────

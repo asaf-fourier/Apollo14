@@ -1,6 +1,8 @@
 """Tests for the field-resolved polychromatic Zemax detector export."""
 
 import ast
+import gzip
+import importlib
 import json
 import subprocess
 import sys
@@ -16,6 +18,8 @@ import apollo14.export.zemax.reporting.html_plotting as html_plotting
 import apollo14.export.zemax.reporting.position_space_analysis as position_space_analysis
 import apollo14.export.zemax.reporting.zemax_aperture_report as zemax_aperture_report
 import apollo14.export.zemax.reporting.zemax_coating_report as zemax_coating_report
+import apollo14.export.zemax.reporting.zemax_eyebox_hit_angles as zemax_eyebox_hit_angles
+import apollo14.export.zemax.reporting.zemax_model_report as zemax_model_report
 import apollo14.export.zemax.reporting.zemax_pupil_report as zemax_pupil_report
 from apollo14.export.zemax.bundle import (
     GENERATED_SCRIPTS_DIRECTORY,
@@ -26,9 +30,11 @@ from apollo14.export.zemax.bundle import (
 )
 from apollo14.export.zemax.prescription import SourceSpec, build_prescription
 from apollo14.export.zemax.reporting.position_space_analysis import (
+    DerivedDetectorSpec,
     NativeDetectorArchive,
     PositionSpaceCube,
     SystemSpectrum,
+    derive_detector_cube,
     detector_directory_name,
     write_position_space_index,
 )
@@ -40,6 +46,91 @@ from apollo14.export.zemax.templates.zosapi_script import (
 from apollo14.system import OpticalSystem
 from apollo14.units import nm
 from tests.zosapi_test_helpers import generated_builder_module
+
+
+@pytest.mark.parametrize(
+    ("legacy_name", "canonical_name", "symbol"),
+    [
+        (
+            "apollo14.export.fov_grid",
+            "apollo14.export.zemax.fov_grid",
+            "ExportFovSample",
+        ),
+        (
+            "apollo14.export.html_plotting",
+            "apollo14.export.zemax.reporting.html_plotting",
+            "nice_scale",
+        ),
+        (
+            "apollo14.export.position_space_analysis",
+            "apollo14.export.zemax.reporting.position_space_analysis",
+            "PositionSpaceCube",
+        ),
+        (
+            "apollo14.export.position_space_common",
+            "apollo14.export.zemax.reporting.position_space_common",
+            "SCHEMA_VERSION",
+        ),
+        (
+            "apollo14.export.position_space_core",
+            "apollo14.export.zemax.reporting.position_space_core",
+            "derive_detector_cube",
+        ),
+        (
+            "apollo14.export.position_space_index",
+            "apollo14.export.zemax.reporting.position_space_index",
+            "write_position_space_index",
+        ),
+        (
+            "apollo14.export.position_space_native",
+            "apollo14.export.zemax.reporting.position_space_native",
+            "NativeDetectorArchive",
+        ),
+        (
+            "apollo14.export.position_space_rendering",
+            "apollo14.export.zemax.reporting.position_space_rendering",
+            "_format_angle_deg",
+        ),
+        (
+            "apollo14.export.zemax_angular_response",
+            "apollo14.export.zemax.reporting.zemax_angular_response",
+            "write_angular_response_report",
+        ),
+        (
+            "apollo14.export.zemax_coating_report",
+            "apollo14.export.zemax.reporting.zemax_coating_report",
+            "write_coating_report",
+        ),
+        (
+            "apollo14.export.zemax_pupil_report",
+            "apollo14.export.zemax.reporting.zemax_pupil_report",
+            "PupilReportSpec",
+        ),
+        (
+            "apollo14.export.zosapi_build_template",
+            "apollo14.export.zemax.templates.zosapi_build_template",
+            "BUILD_SCRIPT",
+        ),
+        (
+            "apollo14.export.zosapi_runner_template",
+            "apollo14.export.zemax.templates.zosapi_runner_template",
+            "BUILD_AND_RUN_SCRIPT",
+        ),
+        (
+            "apollo14.export.zosapi_sweep_template",
+            "apollo14.export.zemax.templates.zosapi_sweep_template",
+            "SWEEP_SCRIPT",
+        ),
+    ],
+)
+def test_legacy_export_modules_delegate_to_canonical_implementations(
+    legacy_name, canonical_name, symbol
+):
+    """Compatibility imports must never become independent implementations."""
+    legacy = importlib.import_module(legacy_name)
+    canonical = importlib.import_module(canonical_name)
+
+    assert getattr(legacy, symbol) is getattr(canonical, symbol)
 
 
 def _detector():
@@ -98,6 +189,59 @@ def _filled_cube():
             ],
         )
     return cube
+
+
+def test_derived_detector_cube_resamples_one_physical_detector_without_flux_gain():
+    detector = {
+        "index": 7,
+        "comment": "pupil",
+        "data": {
+            "pixels_x": 2,
+            "pixels_y": 2,
+            "half_width_x": 2.0,
+            "half_width_y": 2.0,
+        },
+        "zemax_local_axes_world": {"x": [1, 0, 0], "y": [0, 1, 0]},
+    }
+    source = {"index": 11, "label": "on_axis", "data": {"sweep_power": 1.0}}
+    cube = PositionSpaceCube(detector, [source], _spectrum())
+    cube.record(source["index"], [[4.0, 8.0], [12.0, 16.0]])
+
+    derived = derive_detector_cube(
+        cube,
+        DerivedDetectorSpec(
+            detector_label="eyebox",
+            source_detector_label="pupil",
+            half_width_x_mm=1.0,
+            half_width_y_mm=1.0,
+            pixels_x=2,
+            pixels_y=2,
+        ),
+    )
+
+    assert derived.detector_label == "eyebox"
+    assert derived.detector.get("index") is None
+    assert np.allclose(derived.rows(0), [[1.0, 2.0], [3.0, 4.0]])
+    assert derived.total_flux(0) == pytest.approx(10.0)
+    assert derived.total_flux(0) <= cube.total_flux(0)
+    assert derived.detector["derivation"]["source_detector_label"] == "pupil"
+
+
+def test_derived_detector_rejects_a_region_outside_its_physical_source():
+    cube = _filled_cube()
+    with pytest.raises(ValueError, match="lies outside source detector"):
+        derive_detector_cube(
+            cube,
+            DerivedDetectorSpec(
+                detector_label="eyebox",
+                source_detector_label="pupil",
+                half_width_x_mm=1.0,
+                half_width_y_mm=1.0,
+                pixels_x=2,
+                pixels_y=2,
+                center_x_mm=3.0,
+            ),
+        )
 
 
 def test_human_readable_numbers_remove_float_noise_and_trailing_zeros():
@@ -178,6 +322,8 @@ def test_position_space_cube_writes_portable_dense_data_and_graphics(tmp_path):
     assert metadata["spectrum"]["source_wavenumber"] == 0
     assert metadata["trace"] == {"use_polarization": True}
     assert len(metadata["files"]["slices"]) == 2
+    assert metadata["files"]["slices"][0]["mean_over_x"] == pytest.approx([1.0, 4.0])
+    assert metadata["files"]["slices"][1]["mean_over_x"] == pytest.approx([101.0, 104.0])
     assert "pixel 1 is at local (-x, -y)" in metadata["pixel_row_order"]
     assert metadata["display"]["global_max_flux"] == 105.0
     assert metadata["display"]["color_scale"]["maximum"] == 125.0
@@ -292,7 +438,7 @@ def test_native_detector_archive_writes_native_manifest_and_zpl_macro(tmp_path):
     result = archive.write(viewer_config)
 
     manifest = json.loads(Path(result["manifest"]).read_text())
-    assert manifest["schema_version"] == 3
+    assert manifest["schema_version"] == 4
     assert manifest["format"]["extension"] == ".DDR"
     assert len(manifest["files"]) == 2
     assert manifest["fields"][1]["field_number"] == 2
@@ -392,7 +538,15 @@ def test_generated_bundle_copies_the_standalone_report_modules(tmp_path):
     _write_generated_scripts(tmp_path)
 
     assert (tmp_path / "build_and_run.py").is_file()
-    assert (tmp_path / GENERATED_SCRIPTS_DIRECTORY / "build_zemax_model.py").is_file()
+    generated_builder = (
+        tmp_path / GENERATED_SCRIPTS_DIRECTORY / "build_zemax_model.py"
+    )
+    assert generated_builder.is_file()
+    generated_builder_text = generated_builder.read_text(encoding="utf-8")
+    assert "_install_glass_catalog" in generated_builder_text
+    assert "_set_required_material" in generated_builder_text
+    assert "material: <blank (transparent)>" in generated_builder_text
+    assert "material assignment did not persist" in generated_builder_text
     assert (tmp_path / GENERATED_SCRIPTS_DIRECTORY / "run_fov_sweep.py").is_file()
     assert not (tmp_path / "build_zemax_model.py").exists()
     for file_name, source in _portable_report_sources().items():
@@ -412,6 +566,9 @@ def test_generated_bundle_copies_the_standalone_report_modules(tmp_path):
                 "from zemax_pupil_report import PupilReportSpec; "
                 "from zemax_aperture_report import ApertureSweepReport; "
                 "from zemax_angular_response import write_angular_response_report; "
+                "from zemax_eyebox_hit_angles import "
+                "write_zemax_eyebox_hit_angle_report; "
+                "from zemax_model_report import write_model_description_report; "
                 "from eyebox_overlap_report import EyeboxOverlapReportSpec; "
                 "print('portable imports ok')"
             ),
@@ -456,6 +613,51 @@ def test_generated_windows_code_parses_with_python38_grammar():
 
     for file_name, source in portable_sources.items():
         ast.parse(source, filename=file_name, feature_version=(3, 8))
+
+
+def test_generated_builder_explicitly_assigns_blank_detector_material(monkeypatch):
+    """Blank is a meaningful transparent detector material in OpticStudio."""
+    monkeypatch.setitem(sys.modules, "clr", types.ModuleType("clr"))
+    builder = generated_builder_module()
+    detector = types.SimpleNamespace(
+        Material="ABSORB",
+        NumberXPixels=100,
+        NumberYPixels=100,
+    )
+
+    builder._apply_object_metadata(
+        types.SimpleNamespace(),
+        detector,
+        None,
+        {
+            "type": "detector_rectangle",
+            "material": "",
+            "inside_of": 0,
+            "data": {"pixels_x": 200, "pixels_y": 200},
+        },
+        "eyebox",
+    )
+
+    assert detector.Material == ""
+    assert detector.NumberXPixels == 200
+    assert detector.NumberYPixels == 200
+
+    class DetectorRejectingBlankMaterial:
+        @property
+        def Material(self):  # noqa: N802 - mirrors ZOS-API.
+            return "ABSORB"
+
+        @Material.setter
+        def Material(self, unused_value):  # noqa: N802 - mirrors ZOS-API.
+            pass
+
+    with pytest.raises(RuntimeError, match="did not persist"):
+        builder._set_required_material(
+            DetectorRejectingBlankMaterial(),
+            "",
+            "eyebox",
+            "<blank (transparent)>",
+        )
 
 
 def test_generated_builder_downcasts_and_disables_zero_power_source(monkeypatch):
@@ -540,14 +742,14 @@ def test_generated_builder_downcasts_and_disables_zero_power_source(monkeypatch)
         },
         "test source",
     )
-    assert implementation.Power == 1.0
-    assert implementation.NumberOfLayoutRays == 1
-    assert implementation.NumberOfAnalysisRays == 1
+    assert implementation.Power == 1.25
+    assert implementation.NumberOfLayoutRays == 7
+    assert implementation.NumberOfAnalysisRays == 0
     assert implementation.XHalfAngle == 0.25
     assert implementation.YHalfAngle == 0.5
-    assert object_row.row_cells[11].IntegerValue == 7
-    assert object_row.row_cells[12].IntegerValue == 0
-    assert object_row.row_cells[13].DoubleValue == 1.25
+    assert object_row.row_cells[11].IntegerValue is None
+    assert object_row.row_cells[12].IntegerValue is None
+    assert object_row.row_cells[13].DoubleValue == 1.0
 
 
 def test_build_and_run_rejects_stale_html_report_layouts():
@@ -578,6 +780,18 @@ def test_build_and_run_expects_the_configured_overlap_page(tmp_path):
             {
                 "objects": [],
                 "analyses": {
+                    "derived_detectors": [
+                        {
+                            "detector_label": "eyebox",
+                            "source_detector_label": "pupil",
+                        }
+                    ],
+                    "pupil_reports": [
+                        {
+                            "report_name": "zemax_eyebox_report",
+                            "export_angular_response": True,
+                        }
+                    ],
                     "eyebox_overlap_report": {
                         "report_name": "eyebox_field_overlap",
                     }
@@ -588,7 +802,13 @@ def test_build_and_run_expects_the_configured_overlap_page(tmp_path):
 
     expected = namespace["_expected_html_reports"](tmp_path / "out", prescription_path)
 
+    assert (
+        tmp_path / "out" / "reports" / "zemax_model_description" / "index.html"
+        in expected
+    )
+    assert tmp_path / "out" / "eyebox" / "position_space.html" in expected
     assert tmp_path / "out" / "reports" / "eyebox_field_overlap" / "index.html" in expected
+    assert tmp_path / "out" / "reports" / "eyebox_hit_angles" / "index.html" in expected
 
 
 def test_position_space_readme_explains_output_and_opticstudio_viewer():
@@ -600,6 +820,8 @@ def test_position_space_readme_explains_output_and_opticstudio_viewer():
     assert "fixed left menu" in text
     assert "right pane" in text
     assert "browser Back or Forward" in text
+    assert "Zemax model description" in text
+    assert "interactive 3D drawing" in text
     assert "position_space.npz" in text
     assert "rounded tick values" in text
     assert "numeric color bar" in text
@@ -627,6 +849,9 @@ def test_generated_sweep_uses_sweep_power_and_polychromatic_wavenumber(monkeypat
     monkeypatch.setitem(sys.modules, "zemax_pupil_report", zemax_pupil_report)
     monkeypatch.setitem(sys.modules, "zemax_aperture_report", zemax_aperture_report)
     monkeypatch.setitem(sys.modules, "zemax_coating_report", zemax_coating_report)
+    monkeypatch.setitem(
+        sys.modules, "zemax_eyebox_hit_angles", zemax_eyebox_hit_angles)
+    monkeypatch.setitem(sys.modules, "zemax_model_report", zemax_model_report)
 
     namespace = {
         "__name__": "generated_sweep_test",
@@ -657,6 +882,22 @@ def test_generated_sweep_uses_sweep_power_and_polychromatic_wavenumber(monkeypat
         @Power.setter
         def Power(self, unused_value):  # noqa: N802 - mirrors ZOS-API.
             # Reproduce the ineffective typed setter in the reported failure.
+            return None
+
+        @property
+        def NumberOfAnalysisRays(self):  # noqa: N802 - mirrors ZOS-API.
+            return self.source.analysis_rays
+
+        @NumberOfAnalysisRays.setter
+        def NumberOfAnalysisRays(self, unused_value):  # noqa: N802
+            return None
+
+        @property
+        def WaveNumber(self):  # noqa: N802 - mirrors ZOS-API.
+            return self.source.wave_number
+
+        @WaveNumber.setter
+        def WaveNumber(self, unused_value):  # noqa: N802 - mirrors ZOS-API.
             return None
 
     class SourceDataInterface:
@@ -699,10 +940,10 @@ def test_generated_sweep_uses_sweep_power_and_polychromatic_wavenumber(monkeypat
             return None
 
     class Cell:
-        def __init__(self, source, column, writable):
+        def __init__(self, source, column, updates_semantic_state):
             self.source = source
             self.column = column
-            self.writable = writable
+            self.updates_semantic_state = updates_semantic_state
             self.value = None
 
         @property
@@ -715,26 +956,34 @@ def test_generated_sweep_uses_sweep_power_and_polychromatic_wavenumber(monkeypat
         def IntegerValue(self, value):  # noqa: N802 - mirrors ZOS-API.
             if self.column not in ("Par2", "Par4"):
                 raise TypeError("Expected Integer, got 'Double'")
-            if self.writable:
-                self.value = int(value)
+            self.value = int(value)
+            if self.updates_semantic_state:
+                if self.column == "Par2":
+                    self.source.analysis_rays = int(value)
+                else:
+                    self.source.wave_number = int(value)
 
         @property
         def DoubleValue(self):  # noqa: N802 - mirrors ZOS-API.
             if self.column != "Par3":
                 raise TypeError("Expected Double, got 'Integer'")
-            return DotNetDouble(self.source.power)
+            value = self.source.power if self.value is None else self.value
+            return DotNetDouble(value)
 
         @DoubleValue.setter
         def DoubleValue(self, value):  # noqa: N802 - mirrors ZOS-API.
             if self.column != "Par3":
                 raise TypeError("Expected Double, got 'Integer'")
             self.source.power_write_attempts.append(float(value))
-            if self.writable and float(value) > 0.0:
+            self.value = float(value)
+            if self.updates_semantic_state and float(value) > 0.0:
                 self.source.power = float(value)
 
     class SourceObject:
         def __init__(self):
             self.power = 1.0
+            self.analysis_rays = 1
+            self.wave_number = 1
             self.power_write_attempts = []
             self.ObjectData = SourceDataInterface(self)
             self.SourcesData = SourcesDataInterface()
@@ -742,7 +991,8 @@ def test_generated_sweep_uses_sweep_power_and_polychromatic_wavenumber(monkeypat
             self.row_cells = {}
 
         def GetObjectCell(self, column):  # noqa: N802 - mirrors ZOS-API.
-            # This route silently ignores writes in the reported environment.
+            # This route accepts and reads back a value without changing the
+            # source's semantic state in the reported environment.
             return self.cells.setdefault(column, Cell(self, column, False))
 
         def GetCellAt(self, cell_number):  # noqa: N802 - mirrors ZOS-API.
@@ -799,7 +1049,19 @@ def test_generated_sweep_uses_sweep_power_and_polychromatic_wavenumber(monkeypat
     assert source_objects[1].power == 1.0
     assert float(source_objects[2].row_cells[13].DoubleValue) == 1.5
     assert source_objects[1].power_write_attempts == []
-    assert source_objects[2].power_write_attempts == [1.5]
+    assert source_objects[2].power_write_attempts == [1.5, 1.5]
+    assert source_objects[1].analysis_rays == 0
+    assert source_objects[2].analysis_rays == 23
+    assert source_objects[1].wave_number == 0
+    assert source_objects[2].wave_number == 0
+
+    selected_index = namespace["set_only_active_source"](
+        editor, sources, 1, zosapi, previous_active_index=2
+    )
+    assert selected_index == 1
+    assert source_objects[1].row_cells[12].IntegerValue == 17
+    assert source_objects[2].row_cells[12].IntegerValue == 0
+
     with pytest.raises(KeyError, match="not unique"):
         namespace["set_only_active_source"](editor, sources, 3, zosapi)
 
@@ -823,6 +1085,49 @@ def test_generated_sweep_uses_sweep_power_and_polychromatic_wavenumber(monkeypat
     )
     with pytest.raises(RuntimeError, match="rejected detector"):
         namespace["_read_detector_with_nce"](failed_system, 7, 1, 1)
+
+    class BulkDetectorData:
+        def __init__(self, values_by_row):
+            self.values_by_row = values_by_row
+
+        def GetLength(self, axis):  # noqa: N802 - mirrors a .NET rectangular array.
+            return len(self.values_by_row) if axis == 0 else len(self.values_by_row[0])
+
+        def __getitem__(self, coordinates):
+            row, column = coordinates
+            return self.values_by_row[row][column]
+
+    bulk_system = types.SimpleNamespace(
+        NCE=types.SimpleNamespace(
+            GetAllDetectorDataSafe=lambda detector_index, data: BulkDetectorData(
+                # ZOS-API returns rows[y, x], with x changing fastest.
+                [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+            ),
+            GetDetectorData=lambda detector_index, pixel, data: (
+                (True, 21.0) if pixel == 0 else pytest.fail(
+                    "Per-pixel detector read should not run after a valid bulk read.")
+            ),
+        )
+    )
+    rows, route = namespace["read_detector"](bulk_system, 7, 3, 2)
+    assert rows == [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    assert route == "NCE.GetAllDetectorDataSafe(data=0: flux per pixel)"
+
+    per_pixel_values = {0: 3.0, 1: 1.0, 2: 2.0}
+    inconsistent_bulk_system = types.SimpleNamespace(
+        NCE=types.SimpleNamespace(
+            GetAllDetectorDataSafe=lambda detector_index, data: BulkDetectorData(
+                [[0.0, 0.0]]
+            ),
+            GetDetectorData=lambda detector_index, pixel, data: (
+                True, per_pixel_values[pixel]
+            ),
+        )
+    )
+    rows, route = namespace["read_detector"](
+        inconsistent_bulk_system, 7, 2, 1)
+    assert rows == [[1.0, 2.0]]
+    assert route == "NCE.GetDetectorData(data=0: per-pixel fallback)"
 
     class FailingTrace:
         closed = False
@@ -854,6 +1159,7 @@ def test_generated_sweep_uses_sweep_power_and_polychromatic_wavenumber(monkeypat
     )
     with pytest.raises(RuntimeError, match="trace failed"):
         namespace["clear_and_trace"](trace_system, [{"index": 7}])
+    assert ray_trace.NumberOfCores == namespace["os"].cpu_count()
     assert ray_trace.events == [
         ("clear_all", 0),
         ("clear_object", 7),
@@ -877,8 +1183,8 @@ def test_generated_sweep_uses_sweep_power_and_polychromatic_wavenumber(monkeypat
     assert uncleared_trace.closed is True
 
 
-def test_generated_sweep_traces_once_per_field_for_all_detectors(tmp_path, monkeypatch):
-    """The generated runner should not retrace identical states per detector."""
+def test_generated_sweep_derives_eyebox_from_one_physical_detector(tmp_path, monkeypatch):
+    """The logical eyebox must reuse pupil rays without another NSC detector."""
     fake_clr = types.ModuleType("clr")
     monkeypatch.setitem(sys.modules, "clr", fake_clr)
     fake_builder = generated_builder_module()
@@ -887,6 +1193,9 @@ def test_generated_sweep_traces_once_per_field_for_all_detectors(tmp_path, monke
     monkeypatch.setitem(sys.modules, "zemax_pupil_report", zemax_pupil_report)
     monkeypatch.setitem(sys.modules, "zemax_aperture_report", zemax_aperture_report)
     monkeypatch.setitem(sys.modules, "zemax_coating_report", zemax_coating_report)
+    monkeypatch.setitem(
+        sys.modules, "zemax_eyebox_hit_angles", zemax_eyebox_hit_angles)
+    monkeypatch.setitem(sys.modules, "zemax_model_report", zemax_model_report)
 
     namespace = {
         "__name__": "generated_sweep_test",
@@ -1022,16 +1331,6 @@ def test_generated_sweep_traces_once_per_field_for_all_detectors(tmp_path, monke
                 "half_width_y": 1.0,
             },
         },
-        {
-            "index": 8,
-            "comment": "eyebox",
-            "data": {
-                "pixels_x": 2,
-                "pixels_y": 2,
-                "half_width_x": 1.0,
-                "half_width_y": 1.0,
-            },
-        },
     ]
     traced = []
     namespace["clear_and_trace"] = (
@@ -1091,11 +1390,27 @@ def test_generated_sweep_traces_once_per_field_for_all_detectors(tmp_path, monke
             },
         ],
         eyebox_overlap_report={"detector_label": "eyebox"},
+        derived_detector_specs=[
+            {
+                "detector_label": "eyebox",
+                "source_detector_label": "pupil",
+                "half_width_x_mm": 1.0,
+                "half_width_y_mm": 1.0,
+                "pixels_x": 2,
+                "pixels_y": 2,
+                "center_x_mm": 0.0,
+                "center_y_mm": 0.0,
+            }
+        ],
     )
 
-    assert traced == [[7, 8], [7, 8]]
-    assert len(native_saves) == 4
-    assert all(path.is_file() for _, path in native_saves)
+    assert traced == [[7], [7]]
+    assert len(native_saves) == 2
+    for detector_index, path in native_saves:
+        assert not path.exists()
+        assert gzip.decompress(path.with_suffix(".DDR.gz").read_bytes()) == (
+            f"detector {detector_index}".encode()
+        )
     assert cast_inputs == [untyped_viewer_settings[0]]
     assert viewer_settings[0].detector_index == 7
     assert viewer_settings[0].ShowAs == "FalseColor"
@@ -1109,10 +1424,12 @@ def test_generated_sweep_traces_once_per_field_for_all_detectors(tmp_path, monke
         "reports/zemax_pupil_report/index.html",
         "reports/zemax_eyebox_report/index.html",
         "reports/zemax_eyebox_report/angular_response.html",
+        "reports/eyebox_hit_angles/index.html",
         "reports/eyebox_field_overlap/index.html",
     ]
     assert [report["detector_label"] for report in index["derived_reports"]] == [
         "pupil",
+        "eyebox",
         "eyebox",
         "eyebox",
         "eyebox",
@@ -1123,6 +1440,16 @@ def test_generated_sweep_traces_once_per_field_for_all_detectors(tmp_path, monke
     assert (eyebox_directory / "index.html").is_file()
     assert (eyebox_directory / "angular_response.html").is_file()
     assert (eyebox_directory / "angular_response.csv").is_file()
+    hit_angle_directory = tmp_path / "out" / "reports" / "eyebox_hit_angles"
+    assert (hit_angle_directory / "index.html").is_file()
+    assert (hit_angle_directory / "angle_hits.csv").is_file()
+    hit_angle_report = json.loads((hit_angle_directory / "report.json").read_text())
+    assert hit_angle_report["threshold"] == {
+        "default_percent": 50,
+        "step_percent": 5,
+        "minimum_percent": 0,
+        "maximum_percent": 100,
+    }
     overlap_directory = tmp_path / "out" / "reports" / "eyebox_field_overlap"
     assert (overlap_directory / "index.html").is_file()
     overlap_report = json.loads((overlap_directory / "report.json").read_text())
@@ -1132,18 +1459,19 @@ def test_generated_sweep_traces_once_per_field_for_all_detectors(tmp_path, monke
     assert pupil_report["provenance"]["calculation_engine"].startswith("Zemax")
     eyebox_report = json.loads((eyebox_directory / "report.json").read_text())
     assert eyebox_report["detector"]["label"] == "eyebox"
-    assert index["native_opticstudio"]["records"] == 4
+    assert index["native_opticstudio"]["records"] == 2
     installed_macro = tmp_path / "zemax_macros" / "apollo14_view_position_space.zpl"
     assert Path(index["native_opticstudio"]["macro_list_entry"]) == installed_macro
     assert (
         installed_macro.read_text() == (tmp_path / "apollo14_view_position_space.zpl").read_text()
     )
     assert refreshed_file_lists == [True]
-    assert (tmp_path / "out" / "zemax_detector_data" / "detector_7" / "field_1.DDR").is_file()
+    assert (tmp_path / "out" / "zemax_detector_data" / "detector_7" / "field_1.DDR.gz").is_file()
     native_manifest = json.loads(
         (tmp_path / "out" / "zemax_detector_data" / "native_detector_archive.json").read_text()
     )
-    assert len(native_manifest["files"]) == 4
+    assert len(native_manifest["files"]) == 2
+    assert not (tmp_path / "out" / "zemax_detector_data" / "detector_8").exists()
     assert native_manifest["spectrum"]["source_wavenumber"] == 0
     macro = (tmp_path / "apollo14_view_position_space.zpl").read_text()
     assert 'LOADDETECTOR 1, 7, "out\\zemax_detector_data\\detector_7\\field_1.DDR"' in macro

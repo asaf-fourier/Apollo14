@@ -15,32 +15,43 @@ import zlib
 from array import array
 from pathlib import Path
 
-try:
+if __package__:  # Imported as part of Apollo14.
     from .html_plotting import (
         REPORT_LAYOUT_VERSION,
         format_compact_number,
+        nice_scale,
     )
     from .position_space_common import (
         CSV_FLOAT_FORMAT,
+        DETECTOR_FLUX_UNIT,
         _fov_angles_deg,
         _pixel_centers,
         _product,
         _slug,
         _source_label,
     )
-except ImportError:  # Standalone copies in a generated Zemax bundle.
+    from .report_interactions import json_for_script, with_report_interactions
+    from .report_storage import open_report_text
+else:  # Imported from the flat reporting directory in a generated bundle.
     from html_plotting import (  # type: ignore[no-redef]
         REPORT_LAYOUT_VERSION,
         format_compact_number,
+        nice_scale,
     )
     from position_space_common import (  # type: ignore[no-redef]
         CSV_FLOAT_FORMAT,
+        DETECTOR_FLUX_UNIT,
         _fov_angles_deg,
         _pixel_centers,
         _product,
         _slug,
         _source_label,
     )
+    from report_interactions import (  # type: ignore[no-redef]
+        json_for_script,
+        with_report_interactions,
+    )
+    from report_storage import open_report_text
 
 _NPY_MAGIC = b"\x93NUMPY"
 
@@ -111,7 +122,7 @@ def _npy_bytes(values, shape):
 
 
 def _write_csv_grid(csv_path, rows):
-    with Path(csv_path).open("w", encoding="utf-8", newline="") as handle:
+    with open_report_text(csv_path, "wt") as handle:
         for row in rows:
             handle.write(",".join(format(value, CSV_FLOAT_FORMAT) for value in row) + "\n")
 
@@ -194,13 +205,35 @@ def _color_scale_tick_html(color_scale):
     )
 
 
+def _coordinate_axis_html(bounds, label, axis):
+    """Label bitmap edges in physical units; X increases right and Y down.
+
+    Rounded ticks stay inside the detector's actual bounds. Their positions
+    use those bounds, rather than the rounded scale or pixel-centre range.
+    """
+    minimum, maximum = bounds
+    ticks = []
+    for value in nice_scale(minimum, maximum)["ticks"]:
+        if minimum <= value <= maximum:
+            position = 100.0 * (value - minimum) / (maximum - minimum)
+            ticks.append(
+                f'<span class="coordinate-tick" style="--position:{position:.10g}%">'
+                f"{format_compact_number(value)}</span>"
+            )
+    return (
+        f'<div class="coordinate-axis {axis}-axis">'
+        + "".join(ticks)
+        + f'<span class="coordinate-label">{html.escape(label)}</span></div>'
+    )
+
+
 def _write_html_report(html_path, cube, slice_entries, color_scale):
     """Write an offline field selector for the generated PNG maps."""
     field_options = "\n".join(
         f'<option value="{index}">{html.escape(_field_display(index, source))}</option>'
         for index, source in enumerate(cube.sources)
     )
-    slice_json = json.dumps(slice_entries, separators=(",", ":")).replace("</", "<\\/")
+    slice_json = json_for_script(slice_entries)
     detector_name = html.escape(cube.detector_label)
     shape = " × ".join(str(value) for value in cube.shape)
     source_note = (
@@ -217,6 +250,24 @@ def _write_html_report(html_path, cube, slice_entries, color_scale):
     scale_maximum = format_compact_number(color_scale["maximum"])
     scale_gradient = html.escape(_color_scale_gradient(color_scale["maximum"]), quote=True)
     scale_ticks = _color_scale_tick_html(color_scale)
+    coordinates = {
+        "fields": [
+            {"value": index, "coordinates": _fov_angles_deg(source)}
+            for index, source in enumerate(cube.sources)
+        ],
+        "x_mm": _pixel_centers(cube.half_width_x_mm, cube.pixels_x),
+        "y_mm": _pixel_centers(cube.half_width_y_mm, cube.pixels_y),
+        "x_bounds_mm": [-cube.half_width_x_mm, cube.half_width_x_mm],
+        "y_bounds_mm": [-cube.half_width_y_mm, cube.half_width_y_mm],
+        "x_label": "Detector local x (mm)",
+        "y_label": "Detector local y (mm)",
+        "unit": DETECTOR_FLUX_UNIT,
+    }
+    coordinates_json = json_for_script(coordinates)
+    coordinate_axes = "\n".join(
+        _coordinate_axis_html(coordinates[f"{axis}_bounds_mm"], coordinates[f"{axis}_label"], axis)
+        for axis in ("x", "y")
+    )
 
     page = f"""<!doctype html>
 <html lang="en" data-apollo14-report-layout="{REPORT_LAYOUT_VERSION}">
@@ -234,25 +285,37 @@ def _write_html_report(html_path, cube, slice_entries, color_scale):
   label {{ display: grid; gap: .3rem; font-weight: 600; }}
   select {{ min-width: 18rem; padding: .4rem; }}
   .plot {{
-    display: inline-grid;
-    grid-template-columns: minmax(0, auto) 8.5rem;
-    gap: 1rem;
+    display: grid;
+    grid-template-columns: 4.5rem minmax(0, 720px) 8.5rem;
     align-items: stretch;
     max-width: 100%;
     margin-top: 1rem;
   }}
-  .map {{ background: #0c142a; padding: .5rem; min-width: 0; }}
+  .map {{ grid-column: 2; grid-row: 2; background: #0c142a; min-width: 0; }}
   #map {{
     display: block;
-    width: min(72vw, 720px);
-    max-width: 100%;
-    max-height: 720px;
+    width: 100%;
+    height: auto;
     image-rendering: auto;
   }}
-  .color-scale {{ display: flex; flex-direction: column; min-height: 180px; }}
-  .scale-title {{ margin-bottom: .4rem; font-size: .82rem; font-weight: 700; }}
+  .coordinate-axis {{ position: relative; font: 12px ui-monospace, SFMono-Regular, Consolas, monospace; }}
+  .coordinate-tick, .coordinate-label {{ position: absolute; white-space: nowrap; }}
+  .coordinate-tick::before {{ content: ''; position: absolute; background: currentColor; }}
+  .coordinate-label {{ font-family: system-ui, sans-serif; }}
+  .x-axis {{ grid-column: 2; grid-row: 3; height: 3.8rem; border-top: 1px solid #667085; }}
+  .x-axis .coordinate-tick {{ left: var(--position); top: 0; padding-top: .55rem; transform: translateX(-50%); }}
+  .x-axis .coordinate-tick::before {{ left: 50%; top: 0; width: 1px; height: .35rem; }}
+  .x-axis .coordinate-label {{ left: 50%; bottom: .5rem; transform: translateX(-50%); }}
+  .y-axis {{ grid-column: 1; grid-row: 2; border-right: 1px solid #667085; }}
+  .y-axis .coordinate-tick {{ top: var(--position); right: 0; padding-right: .55rem; transform: translateY(-50%); }}
+  .y-axis .coordinate-tick::before {{ right: 0; top: 50%; width: .35rem; height: 1px; }}
+  .y-axis .coordinate-label {{ left: 0; top: 50%; writing-mode: vertical-rl; transform: translateY(-50%) rotate(180deg); }}
+  .color-scale {{ display: contents; }}
+  .scale-title, .scale-body {{ grid-column: 3; margin-left: 1rem; }}
+  .scale-title {{ grid-row: 1; margin-bottom: .4rem; font-size: .82rem; font-weight: 700; }}
   .scale-title small {{ display: block; font-weight: 400; opacity: .75; }}
-  .scale-body {{ display: grid; grid-template-columns: 1.3rem 1fr; gap: .45rem; flex: 1; }}
+  /* The bitmap sets the row height, so both spatial axes and the color bar align with it. */
+  .scale-body {{ grid-row: 2; display: grid; grid-template-columns: 1.3rem 1fr; gap: .45rem; contain: size; }}
   .scale-bar {{ border: 1px solid #667085; background: {scale_gradient}; }}
   .scale-labels {{
     display: flex;
@@ -267,8 +330,9 @@ def _write_html_report(html_path, cube, slice_entries, color_scale):
   dd {{ margin: 0; }}
   code {{ overflow-wrap: anywhere; }}
   @media (max-width: 620px) {{
-    .plot {{ grid-template-columns: minmax(0, 1fr) 6.5rem; gap: .65rem; }}
-    #map {{ width: 100%; }}
+    .plot {{ grid-template-columns: 3.6rem minmax(0, 1fr) 5rem; }}
+    .coordinate-axis {{ font-size: 11px; }}
+    .scale-title, .scale-body {{ margin-left: .65rem; }}
   }}
 </style>
 </head>
@@ -289,6 +353,7 @@ is drawn at the top; for a Detector Rectangle this is the local -y row. See
   <label>Field / source<select id="field">{field_options}</select></label>
 </div>
 <div class="plot">
+  {coordinate_axes}
   <div class="map"><img id="map" alt="Detector flux heatmap"></div>
   <aside class="color-scale" aria-label="Detector flux color scale">
     <div class="scale-title">Flux per pixel<small>square-root color mapping</small></div>
@@ -298,17 +363,20 @@ is drawn at the top; for a Detector Rectangle this is the local -y row. See
     </div>
   </aside>
 </div>
+<p id="mapAxes" class="report-axes-legend"></p>
+<div id="profileContainer"></div>
 <h2>Selected slice</h2>
 <dl>
   <dt>Source</dt><dd id="source"></dd>
   <dt>Spectrum</dt><dd>Combined System Wavelengths (wavenumber 0)</dd>
   <dt>Total detector flux</dt><dd id="total"></dd>
-  <dt>CSV</dt><dd><a id="csv" href="">open raw pixel grid</a></dd>
+  <dt>CSV</dt><dd><a id="csv" href="" download>download pixel grid</a></dd>
 </dl>
 <p>The spectral weights are already applied inside every detector map. Apply
 only the intended field/angular weights before combining fields.</p>
 <script>
 const slices = {slice_json};
+const coordinates = {coordinates_json};
 const lookup = Object.fromEntries(slices.map(item => [
   String(item.field_index), item
 ]));
@@ -330,14 +398,23 @@ function update() {{
   document.getElementById("source").textContent = item.source_label;
   document.getElementById("total").textContent = formatNumber(item.total_flux);
   document.getElementById("csv").href = item.csv;
+  ReportPlots.updateHeatmap({{
+    id: 'map', meanValues: item.mean_over_x,
+    xValues: coordinates.x_mm, yValues: coordinates.y_mm,
+    xBounds: coordinates.x_bounds_mm, yBounds: coordinates.y_bounds_mm,
+    xLabel: coordinates.x_label, yLabel: coordinates.y_label,
+    yDirection: 'down', valueLabel: coordinates.unit,
+    profileParent: document.getElementById('profileContainer'),
+  }});
 }}
 field.addEventListener("change", update);
+ReportPlots.addZeroButton(field, coordinates.fields);
 update();
 </script>
 </body>
 </html>
 """
-    Path(html_path).write_text(page, encoding="utf-8")
+    Path(html_path).write_text(with_report_interactions(page), encoding="utf-8")
 
 
 def _field_display(field_index, source):

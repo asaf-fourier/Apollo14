@@ -17,14 +17,19 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-try:
+if __package__:  # Imported as part of Apollo14.
     from .html_plotting import REPORT_LAYOUT_VERSION, nice_scale
+    from .report_interactions import json_for_script, with_report_interactions
     from .zemax_pupil_report import (
         PupilReportSpec,
         calculate_pupil_report,
     )
-except ImportError:  # Standalone copies in a generated Zemax bundle.
+else:  # Imported from the flat reporting directory in a generated bundle.
     from html_plotting import REPORT_LAYOUT_VERSION, nice_scale  # type: ignore[no-redef]
+    from report_interactions import (  # type: ignore[no-redef]
+        json_for_script,
+        with_report_interactions,
+    )
     from zemax_pupil_report import (  # type: ignore[no-redef]
         PupilReportSpec,
         calculate_pupil_report,
@@ -475,7 +480,9 @@ class ApertureSweepReport:
             "configuration": self.specification,
             "provenance": {
                 "calculation_engine": "Zemax OpticStudio non-sequential ray trace",
-                "detector_readout": "NCE.GetDetectorData(detector, pixel, data=0)",
+                "detector_readout": (
+                    "ZOS-API detector data=0; bulk read with per-pixel fallback"
+                ),
                 "spectral_mode": "polychromatic_system_wavelengths",
                 "source_wavenumber": 0,
                 "apollo14_reference_values_used": False,
@@ -686,11 +693,11 @@ def _write_field_summary_csv(path, report):
 
 
 def _write_html(path, report):
-    payload = json.dumps(report, separators=(",", ":"), allow_nan=False).replace("</", "<\\/")
+    payload = json_for_script(report)
     page = _HTML_TEMPLATE.replace("__REPORT_LAYOUT_VERSION__", REPORT_LAYOUT_VERSION).replace(
         "__REPORT_DATA__", payload
     )
-    Path(path).write_text(page, encoding="utf-8")
+    Path(path).write_text(with_report_interactions(page), encoding="utf-8")
 
 
 def _variation_axis(values, description):
@@ -993,6 +1000,8 @@ function setup() {
   heightSelect.value = configuration.opening_height_deltas_mm.findIndex(value => Math.abs(value) < 1e-12);
   shiftSelect.value = configuration.vertical_shifts_mm.findIndex(value => Math.abs(value) < 1e-12);
   [detectorSelect,heightSelect,shiftSelect,metricSelect].forEach(element => element.addEventListener('change',redraw));
+  ReportPlots.addZeroButton(heightSelect, configuration.opening_height_deltas_mm.map((height, index) => ({value:index, coordinates:[height]})));
+  ReportPlots.addZeroButton(shiftSelect, configuration.vertical_shifts_mm.map((shift, index) => ({value:index, coordinates:[shift]})));
   writeMethod();
   redraw();
 }
@@ -1003,10 +1012,10 @@ function redraw() {
   const axes = metric.axes === 'fov'
     ? {x:detector.fov.x_deg,y:detector.fov.y_deg,xLabel:'FOV x (deg)',yLabel:'FOV y (deg)'}
     : {x:detector.eye_positions.x_mm,y:detector.eye_positions.y_mm,xLabel:'eye x (mm)',yLabel:'eye y (mm)'};
+  document.getElementById('selectedUnit').textContent = metric.unit;
   drawHeatmap({id:'selectedPlot',matrix:state.detector.arrays[metric.key],
     xValues:axes.x,yValues:axes.y,xLabel:axes.xLabel,yLabel:axes.yLabel,
     scale:detector.display_scales[metric.key]});
-  document.getElementById('selectedUnit').textContent = metric.unit;
   const summary = state.detector.summary;
   document.getElementById('selectedStats').innerHTML = [
     ['opening height',`${formatAxisNumber(state.geometry.opening_height_mm)} mm`],
@@ -1060,6 +1069,8 @@ function normalizedValue(value,scale) {
   return span === 0 ? 0 : (value-scale.minimum)/span;
 }
 function drawHeatmap(options) {
+  const unit = document.getElementById(options.id).closest('.card').querySelector('.unit-label').textContent;
+  ReportPlots.updateHeatmap({...options, valueLabel:unit.replace(/^Color scale(?: units)?: /, '')});
   const canvas = document.getElementById(options.id);
   const context = canvas.getContext('2d');
   const width = canvas.width;

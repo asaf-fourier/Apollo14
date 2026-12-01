@@ -1,14 +1,14 @@
 """Native OpticStudio detector-state archive and ZPL viewer launcher.
 
-This module plans and indexes ``.DDR`` files saved by the generated sweep. It
-also writes the manifest and ZPL macro that restore one field in OpticStudio;
+This module compresses and indexes ``.DDR`` files saved by the generated sweep.
+It writes the manifest and ZPL macro that load a restored field in OpticStudio;
 portable NPZ/HTML rendering remains in separate modules.
 """
 
 import json
 from pathlib import Path
 
-try:
+if __package__:  # Imported as part of Apollo14.
     from .position_space_common import (
         NATIVE_DETECTOR_ARCHIVE_SCHEMA_VERSION,
         SOURCE_WAVENUMBER,
@@ -25,7 +25,13 @@ try:
     )
     from .position_space_core import _coerce_spectrum
     from .position_space_rendering import _format_angle_deg
-except ImportError:  # Standalone copies in a generated Zemax bundle.
+    from .report_storage import (
+        DEFAULT_NATIVE_COMPRESSION,
+        compress_file,
+        compressed_path,
+        file_digest,
+    )
+else:  # Imported from the flat reporting directory in a generated bundle.
     from position_space_common import (  # type: ignore[no-redef]
         NATIVE_DETECTOR_ARCHIVE_SCHEMA_VERSION,
         SOURCE_WAVENUMBER,
@@ -42,14 +48,21 @@ except ImportError:  # Standalone copies in a generated Zemax bundle.
     )
     from position_space_core import _coerce_spectrum
     from position_space_rendering import _format_angle_deg
+    from report_storage import (
+        DEFAULT_NATIVE_COMPRESSION,
+        compress_file,
+        compressed_path,
+        file_digest,
+    )
 
 
 class NativeDetectorArchive:
     """Persist each polychromatic field as native detector data and a ZPL viewer.
 
     A Detector Rectangle's ``.DDR`` file is OpticStudio's own storage format.
-    This class only plans and indexes those files; the ZOS-API runner is
-    responsible for calling ``NCE.SaveDetector`` immediately after each trace.
+    The ZOS-API runner calls ``NCE.SaveDetector`` immediately after each trace.
+    This class compresses and verifies those bytes without interpreting them.
+    ``build_and_run.py --restore-native`` restores the exact original files.
     The generated macro later calls ``LOADDETECTOR`` to restore a selected
     field state without changing source settings or tracing again.
 
@@ -62,6 +75,8 @@ class NativeDetectorArchive:
         detectors: Exported Detector Rectangle entries.
         spectrum: The system spectrum combined in every saved field state.
         macro_name: Filename for the generated OpticStudio macro.
+        compression: ``"gzip"`` for compact storage, or ``None`` to keep files
+            directly loadable by the native viewer without a restore step.
     """
 
     def __init__(
@@ -72,7 +87,10 @@ class NativeDetectorArchive:
         detectors,
         spectrum,
         macro_name="apollo14_view_position_space.zpl",
+        compression=DEFAULT_NATIVE_COMPRESSION,
     ):
+        compressed_path("field.DDR", compression)
+        self.compression = compression
         self.output_directory = Path(output_directory).resolve()
         self.model_directory = Path(model_directory).resolve()
         self.archive_directory = self.output_directory / "zemax_detector_data"
@@ -92,6 +110,7 @@ class NativeDetectorArchive:
         if not self.detectors:
             raise ValueError("Native detector archive needs at least one detector.")
         self._records = {}
+        self._storage = {}
 
     def data_path(self, detector_index, source_index):
         """Return the deterministic ``.DDR`` location for one field trace."""
@@ -117,7 +136,7 @@ class NativeDetectorArchive:
             ) from error
 
     def record(self, detector_index, source_index, path):
-        """Register one successfully written native detector-data file."""
+        """Archive one successful save, verifying bytes before removing the raw file."""
         detector_index = _positive_int(detector_index, "detector index")
         field_index = self.field_index(source_index)
         expected_path = self.data_path(detector_index, source_index).resolve()
@@ -133,7 +152,18 @@ class NativeDetectorArchive:
                 "Native detector data already recorded for detector "
                 f"{detector_index}, field {field_index}."
             )
+        size, checksum = file_digest(actual_path)
+        stored_path = actual_path
+        if self.compression == "gzip":
+            stored_path = compress_file(actual_path, remove_original=True, overwrite=True)
         self._records[key] = actual_path
+        self._storage[key] = {
+            "stored_file": _relative_path_from(stored_path, self.model_directory),
+            "compression": self.compression,
+            "uncompressed_bytes": size,
+            "sha256": checksum,
+        }
+        return stored_path
 
     def write(self, viewer_config_path=None):
         """Write a manifest and a one-macro native Detector Viewer launcher."""
@@ -182,6 +212,7 @@ class NativeDetectorArchive:
             ),
             "format": {
                 "extension": ".DDR",
+                "compression": self.compression,
                 "producer": "ZOSAPI INonSeqEditor.SaveDetector",
                 "quantity": (
                     "Native Detector Rectangle state, including the traced "
@@ -235,6 +266,7 @@ class NativeDetectorArchive:
                     else _relative_path_from(viewer_config_path, self.model_directory)
                 ),
                 "usage": (
+                    "Run python build_and_run.py --restore-native if files are compressed. "
                     "Open the matching .zmx in OpticStudio, run the macro, "
                     "and enter the one-based field number."
                 ),
@@ -250,6 +282,7 @@ class NativeDetectorArchive:
                 ],
                 "manual_prerequisites": [
                     "Run build_and_run.py successfully before using the macro.",
+                    "Run python build_and_run.py --restore-native to restore compressed .DDR files.",
                     "Open the matching apollo14_combiner.zmx from the export bundle.",
                     "Keep out/zemax_detector_data at its generated path beside the model.",
                     "Do not renumber exported detector objects or use the archive with an "
@@ -280,6 +313,7 @@ class NativeDetectorArchive:
             "spectral_mode": SPECTRAL_MODE,
             "source_wavenumber": SOURCE_WAVENUMBER,
             "file": _relative_path_from(path, self.model_directory),
+            **self._storage[detector_index, field_index],
         }
 
     def _zpl_macro_text(self, viewer_config_path):
@@ -313,6 +347,7 @@ class NativeDetectorArchive:
             'PRINT "  2. Open the matching apollo14_combiner.zmx from this export bundle."',
             'PRINT "  3. Keep out\\zemax_detector_data beside the model at the same path."',
             'PRINT "  4. If the model or detector numbering changed, rebuild and rerun."',
+            'PRINT "  5. For compressed data, first run: python build_and_run.py --restore-native"',
             "",
         ]
 

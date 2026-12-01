@@ -11,13 +11,17 @@ generated bundle and runs on the OpticStudio computer.
 """
 
 import csv
-import json
 from pathlib import Path
 
-try:
+if __package__:  # Imported as part of Apollo14.
     from .html_plotting import REPORT_LAYOUT_VERSION
-except ImportError:  # Standalone copy in a generated Zemax bundle.
+    from .report_interactions import json_for_script, with_report_interactions
+else:  # Imported from the flat reporting directory in a generated bundle.
     from html_plotting import REPORT_LAYOUT_VERSION  # type: ignore[no-redef]
+    from report_interactions import (  # type: ignore[no-redef]
+        json_for_script,
+        with_report_interactions,
+    )
 
 
 def write_angular_response_report(report, output_directory):
@@ -232,11 +236,11 @@ def _write_html(path, report, slices, long_csv_name):
             "long_csv": long_csv_name,
         },
     }
-    serialized = json.dumps(payload, separators=(",", ":"), allow_nan=False).replace("</", "<\\/")
+    serialized = json_for_script(payload)
     page = _HTML_TEMPLATE.replace("__REPORT_LAYOUT_VERSION__", REPORT_LAYOUT_VERSION).replace(
         "__ANGULAR_RESPONSE_DATA__", serialized
     )
-    Path(path).write_text(page, encoding="utf-8")
+    Path(path).write_text(with_report_interactions(page), encoding="utf-8")
 
 
 _HTML_TEMPLATE = r"""<!doctype html>
@@ -391,6 +395,9 @@ function drawColorScale(context, canvasWidth, plotHeight) {
 }
 
 function drawMap(matrix) {
+  ReportPlots.updateHeatmap({id:'angularMap', matrix,
+    xValues:report.fov.x_deg, yValues:report.fov.y_deg,
+    xLabel:'FOV x (deg)', yLabel:'FOV y (deg)', valueLabel:report.unit});
   const canvas = document.getElementById('angularMap');
   const context = canvas.getContext('2d');
   const width = canvas.width;
@@ -485,6 +492,9 @@ function setup() {
   selector.value = report.slices.findIndex(entry =>
     entry.eye_x_index === centerX && entry.eye_y_index === centerY);
   selector.addEventListener('change', drawSelected);
+  ReportPlots.addZeroButton(selector, report.slices.map((entry, index) => ({
+    value:index, coordinates:[entry.eye_x_mm, entry.eye_y_mm],
+  })));
   document.getElementById('previous').addEventListener('click', () => stepSelection(-1));
   document.getElementById('next').addEventListener('click', () => stepSelection(1));
   drawSelected();

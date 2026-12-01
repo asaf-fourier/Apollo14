@@ -4,7 +4,7 @@ The prescription is a plain JSON document describing every non-sequential
 object: its type, where it sits, how it is tilted, what it is made of and which
 coating it carries. It is the exporter's testable artifact — all the geometry
 that could silently be wrong lives here, is computed on this side, and is
-checked by ``tests/test_zemax_export.py``. The generated ZOS-API script is then
+checked by ``tests/test_export_perseus_zemax.py``. The generated ZOS-API script is then
 a thin, dumb reader of this document.
 
 A framed :class:`~apollo14.elements.aperture.RectangularAperture` occupies
@@ -47,6 +47,8 @@ DEFAULT_MAX_INTERSECTIONS = 40000
 DEFAULT_MAX_NESTED_TOUCHING_OBJECTS = 100
 DEFAULT_MIN_RELATIVE_INTENSITY = 1e-5
 DEFAULT_MIN_ABSOLUTE_INTENSITY = 1e-5
+# Fallback for general callers; the Perseus example supplies its shared scan shape.
+DEFAULT_DETECTOR_PIXELS = (140, 180)
 PARTIAL_MIRROR_THICKNESS_MM = 0.001
 # Boolean Native operates on solid parents. One micrometre is effectively a
 # plane for this model while still giving the aperture a well-defined volume.
@@ -127,7 +129,7 @@ def build_prescription(
     glass_names: dict[str, str],
     coating_names: dict[str, str] | None = None,
     face_coatings: dict[tuple[str, str], str] | None = None,
-    detector_pixels: tuple[int, int] = (140, 180),
+    detector_pixels: tuple[int, int] = DEFAULT_DETECTOR_PIXELS,
     coating_file: str | None = None,
     glass_catalog: str | None = None,
     max_segments: int = DEFAULT_MAX_SEGMENTS,

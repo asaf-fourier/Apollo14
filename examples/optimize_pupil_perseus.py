@@ -37,18 +37,20 @@ Run::
 
 import dataclasses
 import json
+import platform
 from datetime import datetime
 from pathlib import Path
 
+# Atlas configures XLA_FLAGS during import, so it must precede JAX.
+import atlas
 import jax
 import jax.numpy as jnp
-from atlas import Materials
 
 from apollo14.binning import make_sample_lattice
+from apollo14.coating_materials import schott_n_basf2
 from apollo14.combiner import compensated_reflectances
 from apollo14.elements.pupil import RectangularPupil
 from apollo14.geometry import planar_grid_points
-from apollo14.materials import agc_m074
 from apollo14.perseus import (
     PERSEUS_BEAM_HEIGHT,
     PERSEUS_BEAM_WIDTH,
@@ -84,10 +86,17 @@ from helios.pupil_merit import PupilMeritConfig, merit_breakdown, pupil_merit
 from helios.reports.eyebox_coverage import render_eyebox_coverage_report, trace_eyebox_hits
 from helios.reports.pupil_report import render_pupil_report
 
-# Persistent JIT cache survives across runs so successive optimizations
-# skip the multi-second compile. Cache dir auto-detects from
-# ``$XDG_CACHE_HOME`` or ``~/.cache``, so the script is portable.
-enable_jax_compilation_cache()
+# JAX/jaxlib 0.9.1 and 0.9.2 reject every x86 CPU cache hit when LLVM emits
+# the tuning-only ``prefer-no-gather``/``prefer-no-scatter`` features
+# (openxla/xla#44565). Compile once per CPU process until the upstream fix;
+# keep the persistent cache for accelerator backends and fixed JAX releases.
+_CPU_AOT_CACHE_BUG = (
+    jax.default_backend() == "cpu"
+    and platform.machine().lower() in {"amd64", "x86_64"}
+    and jax.lib.__version__ in {"0.9.1", "0.9.2"}
+)
+if not _CPU_AOT_CACHE_BUG:
+    enable_jax_compilation_cache()
 
 # ── Perseus geometry (fixed; the builder holds the tilts/chassis) ───────────
 # num_mirrors, chassis depth and mirror spacing come from the Perseus library
@@ -96,8 +105,7 @@ enable_jax_compilation_cache()
 # Spacing follows the manufactured wafer pitch and is frozen (not optimized).
 NUM_MIRRORS = PERSEUS_NUM_MIRRORS          # ← tune the mirror count here
 CHASSIS_Z = PERSEUS_CHASSIS_Z              # 3.0 mm full combiner depth
-# COMBINER_MATERIAL = agc_m074              # Atlas glass used for tracing and saved systems
-COMBINER_MATERIAL = Materials.schott.BASF2
+COMBINER_MATERIAL: atlas.Material = schott_n_basf2  # Glass used for tracing and saved systems
 FROZEN_SPACINGS = spacings_for_count(NUM_MIRRORS)   # (M-1,) wafer-pitch gaps
 SEED_SPACING = PERSEUS_MIRROR_STACK_SPAN / (NUM_MIRRORS - 1)   # per-mirror gap
 

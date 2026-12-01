@@ -1,15 +1,33 @@
-"""Dependency-free numeric-scale helpers for portable HTML reports.
+"""Dependency-free numeric helpers for portable HTML reports.
 
 The Zemax report writers are copied out of the Apollo14 package and run on the
 OpticStudio computer. Keeping scale selection here gives every generated
 report the same rounded ticks without depending on NumPy or a plotting
-library.
+library. Row averages keep bitmap profiles tied to the numeric samples.
 """
 
 import math
 
 _NICE_STEP_MULTIPLIERS = (1.0, 2.0, 2.5, 5.0, 10.0)
-REPORT_LAYOUT_VERSION = "horizontal-scale-units-v1"
+REPORT_LAYOUT_VERSION = "numbered-bitmap-axes-v4"
+
+
+def mean_over_x(rows):
+    """Average each row across X, retaining zeros and omitting undefined samples.
+
+    The result has one value per fixed Y coordinate. An entirely undefined row
+    remains ``None`` rather than being misrepresented as zero flux.
+    """
+    if not rows:
+        return []
+    columns = len(rows[0])
+    if any(len(row) != columns for row in rows):
+        raise ValueError("A heatmap must have the same number of columns in every row.")
+    result = []
+    for row in rows:
+        values = [value for value in row if value is not None and math.isfinite(value)]
+        result.append(math.fsum(values) / len(values) if values else None)
+    return result
 
 
 def nice_scale(minimum, maximum, *, target_intervals=4, include_zero=False):

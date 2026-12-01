@@ -9,10 +9,10 @@ import html
 import json
 from pathlib import Path
 
-try:
+if __package__:  # Imported as part of Apollo14.
     from .html_plotting import REPORT_LAYOUT_VERSION
     from .position_space_common import SCHEMA_VERSION, _detector_label, _slug
-except ImportError:  # Standalone copies in a generated Zemax bundle.
+else:  # Imported from the flat reporting directory in a generated bundle.
     from html_plotting import REPORT_LAYOUT_VERSION
     from position_space_common import (  # type: ignore[no-redef]
         SCHEMA_VERSION,
@@ -31,8 +31,10 @@ def write_position_space_index(
         "schema": "apollo14.position_space_index",
         "schema_version": SCHEMA_VERSION,
         "description": (
-            "One independently traced detector-flux cube per detector. See each "
-            "linked position_space.json for axes, units, and normalization."
+            "One detector-flux cube per physical or logical detector region. "
+            "Physical cubes are independently traced; logical cubes identify their "
+            "physical source and derivation. See each linked position_space.json for "
+            "axes, units, normalization, and provenance."
         ),
         "detectors": list(reports),
     }

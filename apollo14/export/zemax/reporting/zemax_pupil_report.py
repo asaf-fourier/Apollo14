@@ -23,13 +23,18 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-try:
+if __package__:  # Imported as part of Apollo14.
     from .html_plotting import REPORT_LAYOUT_VERSION, nice_scale
+    from .report_interactions import json_for_script, with_report_interactions
     from .zemax_angular_response import write_angular_response_report
-except ImportError:  # Standalone copy in a generated Zemax bundle.
+else:  # Imported from the flat reporting directory in a generated bundle.
     from html_plotting import (  # type: ignore[no-redef]
         REPORT_LAYOUT_VERSION,
         nice_scale,
+    )
+    from report_interactions import (  # type: ignore[no-redef]
+        json_for_script,
+        with_report_interactions,
     )
     from zemax_angular_response import (  # type: ignore[no-redef]
         write_angular_response_report,
@@ -343,7 +348,9 @@ def calculate_pupil_report(cube, spec):
         "title": (f"Zemax pupil and FOV report — {cube.detector_label} detector"),
         "provenance": {
             "calculation_engine": "Zemax OpticStudio detector trace",
-            "detector_readout": "NCE.GetDetectorData(detector, pixel, data=0)",
+            "detector_readout": (
+                "ZOS-API detector data=0; bulk read with per-pixel fallback"
+            ),
             "postprocessing": (
                 "Fractional detector-pixel overlap integration and statistics "
                 "performed by the portable bundle report module."
@@ -825,11 +832,11 @@ def _write_field_summary(path, report):
 
 
 def _write_html(path, report):
-    payload = json.dumps(report, separators=(",", ":"), allow_nan=False).replace("</", "<\\/")
+    payload = json_for_script(report)
     page = _HTML_TEMPLATE.replace("__REPORT_LAYOUT_VERSION__", REPORT_LAYOUT_VERSION).replace(
         "__REPORT_DATA__", payload
     )
-    Path(path).write_text(page, encoding="utf-8")
+    Path(path).write_text(with_report_interactions(page), encoding="utf-8")
 
 
 _HTML_TEMPLATE = r"""<!doctype html>
@@ -1058,6 +1065,8 @@ function setup() {
   eyeYSelect.value = Math.floor(eye.y_mm.length / 2);
   eyeXSelect.addEventListener('change', drawSelectedEyePosition);
   eyeYSelect.addEventListener('change', drawSelectedEyePosition);
+  ReportPlots.addZeroButton(eyeXSelect, eye.x_mm.map((x, index) => ({value:index, coordinates:[x]})));
+  ReportPlots.addZeroButton(eyeYSelect, eye.y_mm.map((y, index) => ({value:index, coordinates:[y]})));
 
   drawSelectedEyePosition();
   STATIC_HEATMAPS.forEach(drawHeatmap);
@@ -1136,6 +1145,8 @@ function normalizedValue(value, scale) {
 }
 
 function drawHeatmap(options) {
+  const unit = document.getElementById(options.id).closest('.card').querySelector('.unit-label').textContent;
+  ReportPlots.updateHeatmap({...options, valueLabel:unit.replace(/^Color scale(?: units)?: /, '')});
   const canvas = document.getElementById(options.id);
   const context = canvas.getContext('2d');
   const width = canvas.width;

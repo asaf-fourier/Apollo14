@@ -37,6 +37,7 @@ from apollo14.export.zemax.reporting.eyebox_overlap_geometry import (
 from apollo14.export.zemax.reporting.eyebox_overlap_report import (
     write_eyebox_overlap_report,
 )
+from apollo14.export.zemax.reporting.report_storage import read_csv_grid
 
 __all__ = [
     "DEFAULT_DENSE_ZONE_SETTINGS",
@@ -58,7 +59,11 @@ __all__ = [
 
 @dataclass(frozen=True)
 class PositionSpaceData:
-    """Numeric position-space data and its optional JSON metadata."""
+    """Numeric detector data and metadata; npz_path is its canonical archive path.
+
+    For a CSV-only legacy export that path may not exist; metadata_path identifies
+    the manifest used to load its slices instead.
+    """
 
     flux: np.ndarray
     pixel_x_center_mm: np.ndarray
@@ -74,18 +79,26 @@ def load_position_space(
 ) -> PositionSpaceData:
     """Load numeric arrays and metadata from an exported detector directory.
 
-    ``metadata_path`` defaults to the sibling ``position_space.json`` file.
-    When that file is absent, the JSON embedded in the NPZ archive is used.
+    Accept either a detector directory or its NPZ path. ``metadata_path`` defaults
+    to the sibling ``position_space.json``; without it, embedded NPZ JSON is used.
+    If the NPZ is absent, load the manifest's ordered .csv/.csv.gz slices instead.
+    That legacy fallback retains CSV precision; NPZ is always preferred for exact
+    float64 data. An invalid existing NPZ is never silently bypassed.
     """
     npz_path = Path(npz_path).resolve()
-    if not npz_path.is_file():
-        raise FileNotFoundError(f"Position-space NPZ file does not exist: {npz_path}")
+    if npz_path.is_dir():
+        npz_path = npz_path / "position_space.npz"
 
     requested_metadata_path = None if metadata_path is None else Path(metadata_path).resolve()
     default_metadata_path = npz_path.with_name("position_space.json")
     resolved_metadata_path = requested_metadata_path
     if resolved_metadata_path is None and default_metadata_path.is_file():
         resolved_metadata_path = default_metadata_path
+
+    if not npz_path.is_file():
+        if resolved_metadata_path is None:
+            raise FileNotFoundError(f"Position-space NPZ and CSV metadata do not exist: {npz_path}")
+        return _load_csv_position_space(npz_path, resolved_metadata_path)
 
     with np.load(npz_path, allow_pickle=False) as archive:
         required = {"flux", "pixel_x_center_mm", "pixel_y_center_mm"}
@@ -118,6 +131,23 @@ def load_position_space(
         npz_path=npz_path,
         metadata_path=resolved_metadata_path,
     )
+
+
+def _load_csv_position_space(npz_path: Path, metadata_path: Path) -> PositionSpaceData:
+    """Use manifest field indices, never glob order, to reconstruct a legacy cube."""
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if not isinstance(metadata, dict):
+        raise ValueError("Position-space metadata must be a JSON object.")
+    x_centers = np.asarray(metadata["pixel_x_center_mm"], dtype=float)
+    y_centers = np.asarray(metadata["pixel_y_center_mm"], dtype=float)
+    slices = sorted(metadata["files"]["slices"], key=lambda item: item["field_index"])
+    if not slices or [item["field_index"] for item in slices] != list(range(len(metadata["fields"]))):
+        raise ValueError("CSV slice field indices must cover every field exactly once.")
+    flux = np.asarray([
+        read_csv_grid(metadata_path.parent / item["csv"], shape=(len(y_centers), len(x_centers)))
+        for item in slices
+    ], dtype=float)
+    return PositionSpaceData(flux, x_centers, y_centers, metadata, npz_path, metadata_path)
 
 
 def _metadata_from_archive(archive: Any) -> dict[str, Any]:

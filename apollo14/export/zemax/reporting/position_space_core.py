@@ -9,10 +9,11 @@ import csv
 import json
 import math
 from array import array
+from dataclasses import dataclass
 from pathlib import Path
 
-try:
-    from .html_plotting import nice_nonnegative_scale
+if __package__:  # Imported as part of Apollo14.
+    from .html_plotting import mean_over_x, nice_nonnegative_scale
     from .position_space_common import (
         CSV_FLOAT_FORMAT,
         DETECTOR_FLUX_UNIT,
@@ -38,8 +39,9 @@ try:
         _write_html_report,
         _write_npz,
     )
-except ImportError:  # Standalone copies in a generated Zemax bundle.
-    from html_plotting import nice_nonnegative_scale
+    from .report_storage import DEFAULT_SLICE_COMPRESSION, compressed_path
+else:  # Imported from the flat reporting directory in a generated bundle.
+    from html_plotting import mean_over_x, nice_nonnegative_scale
     from position_space_common import (  # type: ignore[no-redef]
         CSV_FLOAT_FORMAT,
         DETECTOR_FLUX_UNIT,
@@ -65,6 +67,7 @@ except ImportError:  # Standalone copies in a generated Zemax bundle.
         _write_html_report,
         _write_npz,
     )
+    from report_storage import DEFAULT_SLICE_COMPRESSION, compressed_path
 
 
 class SystemSpectrum:
@@ -143,6 +146,194 @@ def _coerce_spectrum(spectrum):
     return SystemSpectrum(spectrum)
 
 
+@dataclass(frozen=True)
+class DerivedDetectorSpec:
+    """A logical detector region resampled from one physical detector cube."""
+
+    detector_label: str
+    source_detector_label: str
+    half_width_x_mm: float
+    half_width_y_mm: float
+    pixels_x: int
+    pixels_y: int
+    center_x_mm: float = 0.0
+    center_y_mm: float = 0.0
+
+    def __post_init__(self):
+        for name in ("detector_label", "source_detector_label"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Derived detector {name} must be a non-empty string.")
+        if self.detector_label == self.source_detector_label:
+            raise ValueError("A derived detector must have a different label from its source.")
+        _positive_float(self.half_width_x_mm, "derived detector half_width_x_mm")
+        _positive_float(self.half_width_y_mm, "derived detector half_width_y_mm")
+        _positive_int(self.pixels_x, "derived detector pixels_x")
+        _positive_int(self.pixels_y, "derived detector pixels_y")
+        _finite_float(self.center_x_mm, "derived detector center_x_mm")
+        _finite_float(self.center_y_mm, "derived detector center_y_mm")
+
+    @classmethod
+    def from_mapping(cls, value):
+        """Build one validated specification from its prescription mapping."""
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, dict):
+            raise TypeError("A derived detector specification must be a mapping.")
+        try:
+            return cls(**value)
+        except TypeError as error:
+            raise ValueError(f"Invalid derived detector specification: {error}") from error
+
+    def as_dict(self):
+        """Return a JSON-serializable prescription representation."""
+        return {
+            "detector_label": self.detector_label,
+            "source_detector_label": self.source_detector_label,
+            "half_width_x_mm": float(self.half_width_x_mm),
+            "half_width_y_mm": float(self.half_width_y_mm),
+            "pixels_x": int(self.pixels_x),
+            "pixels_y": int(self.pixels_y),
+            "center_x_mm": float(self.center_x_mm),
+            "center_y_mm": float(self.center_y_mm),
+        }
+
+
+def normalize_derived_detector_specs(specifications):
+    """Validate logical detector requests and return portable mappings."""
+    normalized = [DerivedDetectorSpec.from_mapping(value) for value in specifications]
+    seen = set()
+    for specification in normalized:
+        key = specification.detector_label.casefold()
+        if key in seen:
+            raise ValueError(
+                f"Duplicate derived detector label {specification.detector_label!r}.")
+        seen.add(key)
+    return [specification.as_dict() for specification in normalized]
+
+
+def derived_detector_entry(source_detector, specification):
+    """Return the logical detector entry inherited from a physical detector."""
+    specification = DerivedDetectorSpec.from_mapping(specification)
+    source_label = _detector_label(source_detector)
+    if source_label != specification.source_detector_label:
+        raise ValueError(
+            f"Derived detector {specification.detector_label!r} requests source "
+            f"{specification.source_detector_label!r}, got {source_label!r}.")
+    _validate_derived_detector_bounds(source_detector, specification)
+    return {
+        "type": "derived_detector_rectangle",
+        "comment": specification.detector_label,
+        "source_detector_label": specification.source_detector_label,
+        "data": {
+            "half_width_x": float(specification.half_width_x_mm),
+            "half_width_y": float(specification.half_width_y_mm),
+            "pixels_x": int(specification.pixels_x),
+            "pixels_y": int(specification.pixels_y),
+        },
+        "zemax_local_axes_world": source_detector.get("zemax_local_axes_world"),
+        "apollo14_local_axes_world": source_detector.get("apollo14_local_axes_world"),
+        "derivation": {
+            "method": "flux_conserving_fractional_pixel_overlap",
+            "source_detector_label": specification.source_detector_label,
+            "center_x_mm": float(specification.center_x_mm),
+            "center_y_mm": float(specification.center_y_mm),
+        },
+    }
+
+
+def _validate_derived_detector_bounds(source_detector, specification):
+    """Require the requested logical rectangle to lie inside its source."""
+    data = source_detector.get("data", {})
+    source_half_x = _positive_float(
+        data.get("half_width_x"), "source detector half_width_x")
+    source_half_y = _positive_float(
+        data.get("half_width_y"), "source detector half_width_y")
+    _positive_int(data.get("pixels_x"), "source detector pixels_x")
+    _positive_int(data.get("pixels_y"), "source detector pixels_y")
+    tolerance = 1.0e-9
+    for axis, center, target_half, source_half in (
+        ("x", specification.center_x_mm, specification.half_width_x_mm, source_half_x),
+        ("y", specification.center_y_mm, specification.half_width_y_mm, source_half_y),
+    ):
+        if center - target_half < -source_half - tolerance or (
+            center + target_half > source_half + tolerance
+        ):
+            raise ValueError(
+                f"Derived detector {specification.detector_label!r} {axis} interval "
+                f"lies outside source detector {specification.source_detector_label!r}.")
+
+
+def derive_detector_cube(source_cube, specification):
+    """Flux-conservingly resample one detector region into a logical cube."""
+    specification = DerivedDetectorSpec.from_mapping(specification)
+    source_cube.assert_complete()
+    detector = derived_detector_entry(source_cube.detector, specification)
+    result = PositionSpaceCube(detector, source_cube.sources, source_cube.spectrum)
+    x_weights = _axis_overlap_weights(
+        source_cube.half_width_x_mm,
+        source_cube.pixels_x,
+        specification.center_x_mm,
+        specification.half_width_x_mm,
+        specification.pixels_x,
+    )
+    y_weights = _axis_overlap_weights(
+        source_cube.half_width_y_mm,
+        source_cube.pixels_y,
+        specification.center_y_mm,
+        specification.half_width_y_mm,
+        specification.pixels_y,
+    )
+
+    for field_index, source in enumerate(source_cube.sources):
+        source_rows = source_cube.rows(field_index)
+        horizontal = [
+            [
+                math.fsum(source_row[index] * fraction for index, fraction in weights)
+                for weights in x_weights
+            ]
+            for source_row in source_rows
+        ]
+        target_rows = [
+            [
+                math.fsum(horizontal[index][column] * fraction for index, fraction in weights)
+                for column in range(specification.pixels_x)
+            ]
+            for weights in y_weights
+        ]
+        result.record(source["index"], target_rows)
+    return result
+
+
+def _axis_overlap_weights(source_half_width, source_pixels, target_center,
+                          target_half_width, target_pixels):
+    """Return sparse source-pixel flux fractions for every target pixel."""
+    source_minimum = -float(source_half_width)
+    source_width = 2.0 * float(source_half_width) / int(source_pixels)
+    target_minimum = float(target_center) - float(target_half_width)
+    target_width = 2.0 * float(target_half_width) / int(target_pixels)
+    result = []
+    for target_index in range(int(target_pixels)):
+        lower = target_minimum + target_index * target_width
+        upper = lower + target_width
+        first = max(0, math.floor((lower - source_minimum) / source_width))
+        last = min(
+            int(source_pixels) - 1,
+            math.ceil((upper - source_minimum) / source_width) - 1,
+        )
+        weights = []
+        for source_index in range(first, last + 1):
+            source_lower = source_minimum + source_index * source_width
+            source_upper = source_lower + source_width
+            overlap = max(0.0, min(upper, source_upper) - max(lower, source_lower))
+            if overlap > 0.0:
+                weights.append((source_index, overlap / source_width))
+        if not weights:
+            raise ValueError("A derived detector pixel does not overlap its source detector.")
+        result.append(weights)
+    return result
+
+
 class PositionSpaceCube:
     """Collect one rectangular detector's polychromatic flux for every field.
 
@@ -152,9 +343,10 @@ class PositionSpaceCube:
         spectrum: :class:`SystemSpectrum`, or wavelengths that receive unit
             relative weights.
 
-    The cube stores detector flux per pixel, as returned by
-    NCE.GetDetectorData(detector, pixel, 0). It is intentionally called a
-    response cube rather than radiance: a discrete source direction has no
+    The cube stores detector flux per pixel from ZOS-API detector data type 0.
+    The generated runner prefers ``GetAllDetectorDataSafe`` and retains
+    ``GetDetectorData`` as a compatibility fallback. It is intentionally called
+    a response cube rather than radiance: a discrete source direction has no
     angular measure until a caller supplies a field/angular weighting.
     """
 
@@ -281,13 +473,16 @@ class PositionSpaceCube:
         except (KeyError, TypeError, ValueError) as error:
             raise KeyError(f"Source {source_index!r} is not part of this response cube.") from error
 
-    def write(self, output_directory, trace_metadata=None):
-        """Write NPZ, JSON, CSV slices, PNG maps, and a local HTML viewer.
+    def write(self, output_directory, trace_metadata=None, *,
+              slice_compression=DEFAULT_SLICE_COMPRESSION):
+        """Write NPZ, JSON, compressed CSV slices, PNG maps, and a local viewer.
 
         The returned mapping uses absolute paths, so a caller can put links to
-        several detectors into a top-level manifest.
+        several detectors into a top-level manifest. Set ``slice_compression=None``
+        to emit legacy plain CSV downloads. NPZ always retains full float64 values.
         """
         self.assert_complete()
+        compressed_path("grid.csv", slice_compression)  # Validate before writing any files.
         output_directory = Path(output_directory)
         output_directory.mkdir(parents=True, exist_ok=True)
         slices_directory = output_directory / "slices"
@@ -300,7 +495,7 @@ class PositionSpaceCube:
         slice_entries = []
         for field_index, source in enumerate(self.sources):
             stem = _slice_stem(field_index, source)
-            csv_path = slices_directory / f"{stem}.csv"
+            csv_path = compressed_path(slices_directory / f"{stem}.csv", slice_compression)
             image_path = images_directory / f"{stem}.png"
             rows = self.rows(field_index)
             _write_csv_grid(csv_path, rows)
@@ -312,7 +507,9 @@ class PositionSpaceCube:
                     "spectral_mode": SPECTRAL_MODE,
                     "source_wavenumber": SOURCE_WAVENUMBER,
                     "total_flux": self.total_flux(field_index),
+                    "mean_over_x": mean_over_x(rows),
                     "csv": _relative_path(csv_path, output_directory),
+                    "csv_compression": slice_compression,
                     "image": _relative_path(image_path, output_directory),
                 }
             )
@@ -419,8 +616,8 @@ class PositionSpaceCube:
                 "axes": ["field", "pixel_y", "pixel_x"],
                 "unit": DETECTOR_FLUX_UNIT,
                 "description": (
-                    "NCE.GetDetectorData(..., data=0): combined polychromatic "
-                    "flux per detector pixel."
+                    "ZOS-API detector data type 0: combined polychromatic flux "
+                    "per detector pixel."
                 ),
             },
             "system_wavelength_um": {
@@ -470,6 +667,7 @@ class PositionSpaceCube:
                 "pixel_area_mm2": pixel_area_mm2,
                 "zemax_local_axes_world": self.detector.get("zemax_local_axes_world"),
                 "apollo14_local_axes_world": self.detector.get("apollo14_local_axes_world"),
+                "derivation": self.detector.get("derivation"),
             },
             "quantity": {
                 "name": "detector_flux",
@@ -523,6 +721,7 @@ class PositionSpaceCube:
             },
             "files": {
                 "npz": "position_space.npz",
+                "numeric_primary": "npz",
                 "metadata": "position_space.json",
                 "summary": _relative_path(summary_path, output_directory),
                 "html": "position_space.html",

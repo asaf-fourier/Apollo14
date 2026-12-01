@@ -27,6 +27,9 @@ physical layer-stack table from the recipe exported to the coating file.
 When it contains an eyebox-overlap configuration, the run derives field
 polygons and their contained overlap quad from the completed numeric detector
 cube without another trace or an image-processing dependency.
+Every run also writes a linked model-description page with 2D and 3D drawings
+and grouped numeric tables from the exact prescription and Polygon Object
+geometry used by the builder.
 
 The runner reads NCE detector data type 0 directly, which is OpticStudio's
 flux-per-pixel quantity. It stops with a clear error rather than silently
@@ -50,15 +53,13 @@ sys.path.insert(0, str(SCRIPT_DIRECTORY))
 sys.path.insert(0, str(REPORTING_DIRECTORY))
 from build_zemax_model import (  # noqa: E402  (shared connection and ZOS-API helpers)
     SOURCE_ANALYSIS_RAYS_PARAMETER,
-    SOURCE_POWER_ATTRIBUTE_CANDIDATES,
     SOURCE_POWER_PARAMETER,
     SOURCE_WAVENUMBER_PARAMETER,
     connect,
     disconnect,
     get_data_implementation,
-    get_object_data_implementation,
-    read_nce_parameter,
-    set_nce_parameter,
+    read_source_parameter,
+    set_source_parameter,
     set_required_attribute,
     source_settings,
 )
@@ -66,6 +67,7 @@ from position_space_analysis import (  # noqa: E402  (generated reporting module
     NativeDetectorArchive,
     PositionSpaceCube,
     SystemSpectrum,
+    derive_detector_cube,
     detector_directory_name,
     write_configured_eyebox_overlap_report,
     write_position_space_index,
@@ -75,6 +77,10 @@ from zemax_pupil_report import (  # noqa: E402  (generated reporting module)
 )
 from zemax_aperture_report import ApertureSweepReport  # noqa: E402  (generated beside this script)
 from zemax_coating_report import write_coating_report  # noqa: E402  (generated beside this script)
+from zemax_eyebox_hit_angles import (  # noqa: E402  (generated beside this script)
+    write_zemax_eyebox_hit_angle_report,
+)
+from zemax_model_report import write_model_description_report  # noqa: E402  (generated beside this script)
 
 DEFAULT_OUTPUT_DIRECTORY = "zemax_sweep"
 SOURCE_COLOR_ENUM_CANDIDATES = ("SystemWavelengths", "SystemWavelength")
@@ -122,44 +128,9 @@ def find_objects(prescription):
 
 
 def _set_source_power(nce_object, ZOSAPI, power):
-    """Set and verify source power, preferring the row-level NCE cell."""
-    expected_value = float(power)
-    errors = []
-    try:
-        set_nce_parameter(
-            nce_object, ZOSAPI, SOURCE_POWER_PARAMETER, expected_value)
-        return
-    except Exception as error:  # noqa: BLE001
-        errors.append(f"NCE parameter 3: {error}")
-
-    # Retain the concrete ObjectData path for releases where the typed source
-    # interface is writable but NCE parameter cells are not.
-    object_data = get_object_data_implementation(nce_object)
-    if object_data is not None:
-        for attribute in SOURCE_POWER_ATTRIBUTE_CANDIDATES:
-            try:
-                getattr(object_data, attribute)
-            except AttributeError:
-                continue
-            except Exception as error:  # noqa: BLE001
-                errors.append(f"ObjectData.{attribute} lookup: {error!r}")
-                continue
-            try:
-                setattr(object_data, attribute, expected_value)
-                observed_value = read_nce_parameter(
-                    nce_object, ZOSAPI, SOURCE_POWER_PARAMETER)
-            except Exception as error:  # noqa: BLE001
-                errors.append(f"ObjectData.{attribute}: {error!r}")
-                continue
-            if observed_value == expected_value:
-                return
-            errors.append(
-                f"ObjectData.{attribute}: requested {expected_value!r}, "
-                f"parameter 3 read back {observed_value!r}")
-    else:
-        errors.append("concrete ObjectData is unavailable")
-    raise RuntimeError(
-        f"Could not set source power to {expected_value!r}; " + "; ".join(errors))
+    """Set and semantically verify source power."""
+    set_source_parameter(
+        nce_object, ZOSAPI, SOURCE_POWER_PARAMETER, float(power))
 
 
 def _system_wavelength_color_mode(ZOSAPI):
@@ -194,16 +165,19 @@ def configure_sources_for_polychromatic_trace(editor, sources, ZOSAPI):
             raise RuntimeError(
                 f"Could not set source {entry.get('label', entry['index'])!r} "
                 f"to System Wavelengths: {error!r}.") from error
-        set_nce_parameter(
+        set_source_parameter(
             nce_object, ZOSAPI, SOURCE_WAVENUMBER_PARAMETER, 0, integer=True)
 
 
-def set_only_active_source(editor, sources, active_index, ZOSAPI):
+def set_only_active_source(
+        editor, sources, active_index, ZOSAPI, previous_active_index=None):
     """Enable one field source by giving only it analysis rays.
 
     Inactive sources retain their valid positive Power and are disabled with an
     analysis-ray count of zero, which works across ZOS-API releases that reject
-    a zero source Power.
+    a zero source Power. The first call resets every source. Later calls may
+    provide the previous active index so only that source and the new source
+    cross the Python/.NET boundary.
     """
     matching_sources = [
         entry for entry in sources if entry["index"] == active_index
@@ -215,20 +189,51 @@ def set_only_active_source(editor, sources, active_index, ZOSAPI):
     active_label = active_source.get("label", active_index)
     settings = source_settings(active_source.get("data", {}), active_label)
 
+    if previous_active_index is None:
+        sources_to_disable = sources
+    else:
+        previous_sources = [
+            entry for entry in sources if entry["index"] == previous_active_index
+        ]
+        if len(previous_sources) != 1:
+            raise KeyError(
+                f"Previous source object {previous_active_index!r} is not unique "
+                "in the sweep.")
+        sources_to_disable = (
+            [] if previous_active_index == active_index else previous_sources
+        )
+
     if settings.sweep_power > 0.0:
         active_object = editor.GetObjectAt(active_source["index"])
         _set_source_power(active_object, ZOSAPI, settings.sweep_power)
 
-    for entry in sources:
+    for entry in sources_to_disable:
         nce_object = editor.GetObjectAt(entry["index"])
-        ray_count = (
-            settings.analysis_rays
-            if entry is active_source and settings.sweep_power > 0.0
-            else 0
-        )
-        set_nce_parameter(
+        set_source_parameter(
             nce_object, ZOSAPI, SOURCE_ANALYSIS_RAYS_PARAMETER,
-            ray_count, integer=True)
+            0, integer=True)
+    active_ray_count = settings.analysis_rays if settings.sweep_power > 0.0 else 0
+    set_source_parameter(
+        editor.GetObjectAt(active_source["index"]),
+        ZOSAPI,
+        SOURCE_ANALYSIS_RAYS_PARAMETER,
+        active_ray_count,
+        integer=True,
+    )
+    return active_index
+
+
+def _source_trace_state(editor, source, ZOSAPI):
+    """Return semantically verified settings for the active source."""
+    nce_object = editor.GetObjectAt(source["index"])
+    return {
+        "analysis_rays": read_source_parameter(
+            nce_object, ZOSAPI, SOURCE_ANALYSIS_RAYS_PARAMETER, integer=True),
+        "power": read_source_parameter(
+            nce_object, ZOSAPI, SOURCE_POWER_PARAMETER),
+        "wavenumber": read_source_parameter(
+            nce_object, ZOSAPI, SOURCE_WAVENUMBER_PARAMETER, integer=True),
+    }
 
 
 def _detector_data_value(system, detector_index, pixel):
@@ -253,6 +258,23 @@ def _uncleared_detectors(system, detector_indices):
     return uncleared
 
 
+def _use_available_ray_trace_cores(ray_trace):
+    """Ask OpticStudio to use all logical CPUs exposed by the host.
+
+    ``NumberOfCores`` is available on current ZOS-API releases. Retain the
+    OpticStudio default when an older release omits it or rejects the host's
+    logical-CPU count.
+    """
+    available_cores = os.cpu_count()
+    if available_cores is None or available_cores < 1:
+        return None
+    try:
+        ray_trace.NumberOfCores = int(available_cores)
+        return int(ray_trace.NumberOfCores)
+    except Exception:  # noqa: BLE001 - compatible with older ZOS-API releases.
+        return None
+
+
 def clear_and_trace(system, detectors):
     """Clear detector state, verify it is empty, then trace exactly one field."""
     detector_indices = [int(detector["index"]) for detector in detectors]
@@ -265,6 +287,7 @@ def clear_and_trace(system, detectors):
         ray_trace.UsePolarization = True
         ray_trace.IgnoreErrors = True
         ray_trace.SaveRays = False
+        _use_available_ray_trace_cores(ray_trace)
 
         # ZOS-API equivalent of OpticStudio's Clear & Trace action. Clear all
         # buffers, then explicitly clear each exported detector on API versions
@@ -290,6 +313,9 @@ def clear_and_trace(system, detectors):
 
 def _read_detector_with_nce(system, detector_index, pixels_x, pixels_y):
     """Read detector pixels directly from the NSC editor."""
+    # Detector Rectangle numbering starts at local (-x, -y), advances in +x,
+    # then moves to the next +y row. Consecutive chunks therefore already
+    # match the response cube's rows[y][x] convention.
     values = [
         _detector_data_value(system, detector_index, pixel)
         for pixel in range(1, pixels_x * pixels_y + 1)
@@ -298,15 +324,78 @@ def _read_detector_with_nce(system, detector_index, pixels_x, pixels_y):
             for row in range(pixels_y)]
 
 
+def _read_detector_bulk(system, detector_index, pixels_x, pixels_y):
+    """Read a complete detector through one ZOS-API bulk-data call."""
+    bulk_data = system.NCE.GetAllDetectorDataSafe(detector_index, 0)
+    if bulk_data is None:
+        raise RuntimeError(
+            f"NCE.GetAllDetectorDataSafe returned no data for detector {detector_index}.")
+
+    # ZOS-API exposes Detector Rectangle data as rows[y, x], matching the
+    # response cube convention. Index both dimensions explicitly so the
+    # mapping remains clear and does not depend on Python.NET iteration order.
+    # A non-square detector test protects this ordering: square detectors have
+    # equal dimensions and therefore cannot expose an accidental axis swap.
+    expected_shape = (int(pixels_y), int(pixels_x))
+    try:
+        observed_shape = (
+            int(bulk_data.GetLength(0)),
+            int(bulk_data.GetLength(1)),
+        )
+    except Exception as error:  # noqa: BLE001 - Python.NET array compatibility.
+        raise RuntimeError(
+            "NCE.GetAllDetectorDataSafe did not return a two-dimensional array."
+        ) from error
+    if observed_shape != expected_shape:
+        raise RuntimeError(
+            f"NCE.GetAllDetectorDataSafe returned shape {observed_shape!r} for "
+            f"detector {detector_index}; expected {expected_shape!r}.")
+
+    return [
+        [float(bulk_data[row, column]) for column in range(pixels_x)]
+        for row in range(pixels_y)
+    ]
+
+
+def _detector_map_total(rows):
+    """Return a stable sum for one detector pixel map."""
+    return math.fsum(value for row in rows for value in row)
+
+
+def _detector_totals_match(pixel_total, authoritative_total):
+    """Compare a pixel sum with Zemax's detector-total sentinel."""
+    scale = max(abs(pixel_total), abs(authoritative_total))
+    return abs(pixel_total - authoritative_total) <= max(
+        1.0e-15, 1.0e-9 * scale)
+
+
 def read_detector(system, detector_index, pixels_x, pixels_y):
-    """Read documented data type 0: detector flux per pixel."""
+    """Read data type 0 and verify it against Zemax's total-flux value."""
+    authoritative_total = _detector_data_value(system, detector_index, 0)
+    bulk_error = None
+    try:
+        rows = _read_detector_bulk(system, detector_index, pixels_x, pixels_y)
+        pixel_total = _detector_map_total(rows)
+        if not _detector_totals_match(pixel_total, authoritative_total):
+            raise RuntimeError(
+                f"bulk pixel sum {pixel_total:.12e} does not match Zemax "
+                f"detector total {authoritative_total:.12e}")
+        return rows, "NCE.GetAllDetectorDataSafe(data=0: flux per pixel)"
+    except Exception as error:  # noqa: BLE001 - retain old-release fallback.
+        bulk_error = error
     try:
         rows = _read_detector_with_nce(system, detector_index, pixels_x, pixels_y)
-        return rows, "NCE.GetDetectorData(data=0: flux per pixel)"
-    except Exception as error:  # noqa: BLE001
+        pixel_total = _detector_map_total(rows)
+        if not _detector_totals_match(pixel_total, authoritative_total):
+            raise RuntimeError(
+                f"per-pixel sum {pixel_total:.12e} does not match Zemax "
+                f"detector total {authoritative_total:.12e}")
+        return rows, "NCE.GetDetectorData(data=0: per-pixel fallback)"
+    except Exception as fallback_error:  # noqa: BLE001
         raise RuntimeError(
-            f"Could not read flux for detector {detector_index} through "
-            f"NCE.GetDetectorData(data=0): {error!r}.") from error
+            f"Could not read flux for detector {detector_index}; bulk read failed "
+            f"with {bulk_error!r}, and the per-pixel fallback failed with "
+            f"{fallback_error!r}.") from fallback_error
 
 
 def _load_sweep_inputs(prescription_path):
@@ -354,8 +443,7 @@ def _save_native_detector_data(system, archive, detector, source):
         raise RuntimeError(
             f"OpticStudio reported a native detector-data save but did not "
             f"create {path}.")
-    archive.record(detector["index"], source["index"], path)
-    return path
+    return archive.record(detector["index"], source["index"], path)
 
 
 def _detector_viewer_settings(analysis, ZOSAPI):
@@ -492,9 +580,73 @@ def _new_detector_outputs(detectors, sources, spectrum, output_directory):
     ]
 
 
+def _new_derived_detector_outputs(detector_outputs, specifications,
+                                  output_directory):
+    """Build logical detector cubes from completed physical detector data."""
+    physical_cubes = {
+        cube.detector_label: cube
+        for _detector, cube, _directory in detector_outputs
+    }
+    results = []
+    for specification in specifications:
+        source_label = specification["source_detector_label"]
+        try:
+            source_cube = physical_cubes[source_label]
+        except KeyError as error:
+            raise ValueError(
+                f"Derived detector {specification.get('detector_label')!r} "
+                f"requests missing physical detector {source_label!r}.") from error
+        cube = derive_detector_cube(source_cube, specification)
+        detector = cube.detector
+        results.append((
+            detector,
+            cube,
+            _detector_output_directory(output_directory, detector),
+        ))
+        totals = [
+            cube.total_flux(field_index)
+            for field_index in range(len(cube.sources))
+        ]
+        print(
+            f"  derived {cube.detector_label} response cube from "
+            f"{source_label} by fractional pixel overlap")
+        print(
+            f"    derived field flux range: {min(totals):.6e} to "
+            f"{max(totals):.6e}")
+        invalid_fields = [
+            source.get("label", f"source_{source['index']}")
+            for source, total in zip(cube.sources, totals)
+            if total <= 0.0
+        ]
+        if invalid_fields:
+            source_totals = [
+                source_cube.total_flux(field_index)
+                for field_index in range(len(source_cube.sources))
+            ]
+            preview = ", ".join(invalid_fields[:8])
+            if len(invalid_fields) > 8:
+                preview += f", ... ({len(invalid_fields)} fields total)"
+            raise RuntimeError(
+                f"Derived detector {cube.detector_label!r} has no flux in its "
+                f"requested region for {preview}. Physical detector "
+                f"{source_label!r} field totals range from "
+                f"{min(source_totals):.6e} to {max(source_totals):.6e}. "
+                "The overlap report was not run on an empty cube.")
+    return results
+
+
+def _detector_hit_count(system, detector_index):
+    """Read Zemax's number-of-ray-hits sentinel when the release exposes it."""
+    try:
+        return _detector_data_value(system, detector_index, -3)
+    except Exception:  # noqa: BLE001 - total-flux validation remains authoritative.
+        return None
+
+
 def _capture_field(system, source, detector_outputs, native_archive):
     """Save and read every detector after one completed field trace."""
     readout_route = None
+    detector_states = []
     for detector, cube, _output_directory in detector_outputs:
         native_path = _save_native_detector_data(
             system, native_archive, detector, source)
@@ -506,11 +658,47 @@ def _capture_field(system, source, detector_outputs, native_archive):
         if readout_route is None:
             readout_route = route
         total = cube.total_flux(cube.field_index(source["index"]))
+        hit_count = _detector_hit_count(system, detector["index"])
+        detector_states.append({
+            "index": int(detector["index"]),
+            "label": cube.detector_label,
+            "total_flux": total,
+            "ray_hits": hit_count,
+        })
+        hit_text = "unavailable" if hit_count is None else f"{hit_count:.0f}"
         print(
             f"  {cube.detector_label}: total flux {total:.6e} "
-            f"[{route}]")
+            f"({hit_text} ray hits) [{route}]")
         print(f"    saved native detector data: {native_path}")
-    return readout_route
+    return readout_route, detector_states
+
+
+def _assert_required_detector_flux(source, source_state, detector_states,
+                                   required_detector_labels):
+    """Stop at the first field that cannot feed a configured derived report."""
+    required = {str(label).casefold() for label in required_detector_labels}
+    invalid = [
+        state for state in detector_states
+        if state["label"].casefold() in required
+        and state["total_flux"] <= 0.0
+    ]
+    if not invalid:
+        return
+
+    source_label = source.get("label", f"source_{source['index']}")
+    detector_text = ", ".join(
+        f"{state['label']}=flux {state['total_flux']:.6e}, hits "
+        + ("unavailable" if state["ray_hits"] is None
+           else f"{state['ray_hits']:.0f}")
+        for state in detector_states
+    )
+    raise RuntimeError(
+        f"Field {source_label!r} produced zero flux on a detector required by "
+        "a derived report. Active source semantic state: "
+        f"analysis rays={source_state['analysis_rays']}, "
+        f"power={source_state['power']:.12g}, "
+        f"wavenumber={source_state['wavenumber']}. Detector results: "
+        f"{detector_text}. The sweep stopped before generating empty reports.")
 
 
 def _trace_metadata(spectrum, readout_route):
@@ -588,6 +776,35 @@ def _write_pupil_reports(detector_outputs, report_specs, output_directory):
             reports.append(record)
             print(f"  wrote Zemax-derived angular response: {related['html']}")
     return reports
+
+
+def _write_eyebox_hit_angle_report(detector_outputs, report_specs,
+                                   output_directory):
+    """Write the threshold page for the angular-response detector cube."""
+    detector_labels = [
+        specification.get("detector_label")
+        for specification in report_specs
+        if specification.get("export_angular_response", False)
+    ]
+    if not detector_labels:
+        return None
+    if len(detector_labels) != 1:
+        raise ValueError(
+            "Exactly one pupil report may request the eyebox hit-angle page; "
+            f"got {detector_labels!r}.")
+    detector_label = detector_labels[0]
+    matching_cubes = [
+        cube
+        for _detector, cube, _directory in detector_outputs
+        if cube.detector_label == detector_label
+    ]
+    if len(matching_cubes) != 1:
+        raise ValueError(
+            f"Hit-angle detector {detector_label!r} does not select one cube.")
+    result = write_zemax_eyebox_hit_angle_report(
+        matching_cubes[0], output_directory)
+    print(f"  wrote eyebox hit-angle intensity report: {result['html']}")
+    return result
 
 
 def _write_eyebox_overlap_report(detector_outputs, specification,
@@ -673,8 +890,15 @@ def _trace_aperture_state(system, ZOSAPI, sources, detectors, spectrum,
                           state_number, state_count):
     """Trace one non-nominal aperture state into temporary detector cubes."""
     cubes = [PositionSpaceCube(detector, sources, spectrum) for detector in detectors]
+    active_source_index = None
     for field_number, source in enumerate(sources, start=1):
-        set_only_active_source(system.NCE, sources, source["index"], ZOSAPI)
+        active_source_index = set_only_active_source(
+            system.NCE,
+            sources,
+            source["index"],
+            ZOSAPI,
+            previous_active_index=active_source_index,
+        )
         label = source.get("label", f"source_{source['index']}")
         print(
             f"  aperture state {state_number}/{state_count}, field "
@@ -755,7 +979,8 @@ def _run_position_space_sweep(system, ZOSAPI, sources, detectors, spectrum,
                               output_directory, model_directory=None,
                               application=None, pupil_report_specs=None,
                               aperture_report=None, coating_report=None,
-                              eyebox_overlap_report=None):
+                              eyebox_overlap_report=None,
+                              derived_detector_specs=None, prescription=None):
     """Trace each field once with its complete system-wavelength spectrum."""
     if not sources:
         raise RuntimeError("The prescription contains no source_two_angle objects.")
@@ -772,23 +997,52 @@ def _run_position_space_sweep(system, ZOSAPI, sources, detectors, spectrum,
 
     configure_sources_for_polychromatic_trace(system.NCE, sources, ZOSAPI)
     readout_route = None
+    active_source_index = None
+    required_detector_labels = {
+        specification["source_detector_label"]
+        for specification in (derived_detector_specs or [])
+    }
     for trace_number, source in enumerate(sources, start=1):
         label = source.get("label", f"source_{source['index']}")
-        set_only_active_source(system.NCE, sources, source["index"], ZOSAPI)
+        active_source_index = set_only_active_source(
+            system.NCE,
+            sources,
+            source["index"],
+            ZOSAPI,
+            previous_active_index=active_source_index,
+        )
+        source_state = _source_trace_state(system.NCE, source, ZOSAPI)
         print(
             f"[{trace_number}/{len(sources)}] {label}, polychromatic "
             "System Wavelengths (wavenumber 0)")
+        print(
+            f"  verified source state: analysis rays "
+            f"{source_state['analysis_rays']}, power "
+            f"{source_state['power']:.12g}, wavenumber "
+            f"{source_state['wavenumber']}")
         clear_and_trace(system, detectors)
-        route = _capture_field(
+        route, detector_states = _capture_field(
             system, source, detector_outputs, native_archive)
+        _assert_required_detector_flux(
+            source, source_state, detector_states, required_detector_labels)
         if readout_route is None:
             readout_route = route
 
+    detector_outputs.extend(_new_derived_detector_outputs(
+        detector_outputs, derived_detector_specs or [], output_directory))
     trace_metadata = _trace_metadata(spectrum, readout_route)
     reports = _write_position_space_reports(
         detector_outputs, output_directory, trace_metadata)
-    derived_reports = _write_pupil_reports(
+    derived_reports = []
+    if prescription is not None:
+        derived_reports.append(write_model_description_report(
+            prescription, output_directory, model_directory))
+    derived_reports.extend(_write_pupil_reports(
+        detector_outputs, pupil_report_specs or [], output_directory))
+    hit_angle_index_record = _write_eyebox_hit_angle_report(
         detector_outputs, pupil_report_specs or [], output_directory)
+    if hit_angle_index_record is not None:
+        derived_reports.append(hit_angle_index_record)
     overlap_index_record = _write_eyebox_overlap_report(
         detector_outputs, eyebox_overlap_report, output_directory)
     if overlap_index_record is not None:
@@ -838,7 +1092,10 @@ def main(model_path, prescription_path, output_directory):
             coating_report=prescription.get(
                 "analyses", {}).get("coating_report"),
             eyebox_overlap_report=prescription.get(
-                "analyses", {}).get("eyebox_overlap_report"))
+                "analyses", {}).get("eyebox_overlap_report"),
+            derived_detector_specs=prescription.get(
+                "analyses", {}).get("derived_detectors", []),
+            prescription=prescription)
     finally:
         disconnect(application)
 

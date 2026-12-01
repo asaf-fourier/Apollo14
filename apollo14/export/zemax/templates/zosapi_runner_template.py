@@ -14,6 +14,7 @@ It locates the generated scripts under ``scripts/`` beside this entry point,
 reads ``prescription.json`` from the bundle root, and writes results to ``out/``.
 """
 
+import argparse
 import json
 import subprocess
 import sys
@@ -27,6 +28,7 @@ sys.path.insert(0, str(REPORTING_DIRECTORY))
 
 from html_plotting import REPORT_LAYOUT_VERSION
 from position_space_analysis import detector_directory_name
+from report_maintenance import main as storage_main
 
 
 class _Tee:
@@ -90,11 +92,19 @@ def _expected_html_reports(out_dir, prescription_path):
     """Return every HTML file that the current prescription should generate."""
     with Path(prescription_path).open(encoding="utf-8") as handle:
         prescription = json.load(handle)
-    reports = [out_dir / "position_space_index.html"]
+    reports = [
+        out_dir / "position_space_index.html",
+        out_dir / "reports" / "zemax_model_description" / "index.html",
+    ]
     for optical_object in prescription.get("objects", []):
         if optical_object.get("type") != "detector_rectangle":
             continue
         directory = detector_directory_name(optical_object)
+        reports.append(out_dir / directory / "position_space.html")
+    for specification in prescription.get("analyses", {}).get(
+            "derived_detectors", []):
+        directory = detector_directory_name(
+            {"comment": specification["detector_label"]})
         reports.append(out_dir / directory / "position_space.html")
     for specification in prescription.get("analyses", {}).get(
             "pupil_reports", []):
@@ -102,6 +112,8 @@ def _expected_html_reports(out_dir, prescription_path):
         reports.append(report_directory / "index.html")
         if specification.get("export_angular_response", False):
             reports.append(report_directory / "angular_response.html")
+            reports.append(
+                out_dir / "reports" / "eyebox_hit_angles" / "index.html")
     aperture_report = prescription.get("analyses", {}).get("aperture_report")
     if aperture_report:
         reports.append(
@@ -146,6 +158,33 @@ def _verify_html_report_layout(out_dir, prescription_path):
 
 def main():
     bundle_dir = BUNDLE_DIRECTORY
+    parser = argparse.ArgumentParser(description=__doc__)
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument("--restore-native", action="store_true",
+                         help="Restore exact .DDR files before using the native ZPL viewer.")
+    storage.add_argument("--compact", action="store_true",
+                         help="Losslessly compact existing CSV slices and native files.")
+    storage.add_argument("--audit-storage", action="store_true",
+                         help="List sizes without changing files or running Zemax.")
+    parser.add_argument("--field", type=int, help="Restore one one-based field number.")
+    parser.add_argument("--keep-native", action="store_true",
+                        help="With --compact, keep native .DDR files uncompressed.")
+    arguments = parser.parse_args()
+    if arguments.field is not None and not arguments.restore_native:
+        parser.error("--field requires --restore-native")
+    if arguments.keep_native and not arguments.compact:
+        parser.error("--keep-native requires --compact")
+    action = ("restore-native" if arguments.restore_native else
+              "compact" if arguments.compact else
+              "audit" if arguments.audit_storage else None)
+    if action:
+        storage_args = [action, str(bundle_dir)]
+        if arguments.field is not None:
+            storage_args.extend(["--field", str(arguments.field)])
+        if arguments.keep_native:
+            storage_args.append("--keep-native")
+        storage_main(storage_args)
+        return
     build_script = bundle_dir / "scripts" / "build_zemax_model.py"
     sweep_script = bundle_dir / "scripts" / "run_fov_sweep.py"
     prescription = bundle_dir / "prescription.json"
@@ -176,6 +215,7 @@ def main():
 
         _verify_html_report_layout(out_dir, prescription)
         print("Build-and-run completed.")
+        print("Before the native ZPL viewer: python build_and_run.py --restore-native")
 
 
 if __name__ == "__main__":

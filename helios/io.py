@@ -335,7 +335,8 @@ def save_optimization_report(
 # figures, internal units), the snapshot is written for *reproduction*:
 # explicit units, 9 significant figures (float32 round-trips exactly), every
 # planar surface's in-plane axes, the glass n(λ) table, and the FOV / eyebox
-# conventions. :func:`load_system_snapshot` rebuilds the system from it alone.
+# conventions. During replay, registered project CSVs take precedence over
+# saved material samples; other materials are rebuilt from the snapshot.
 
 SYSTEM_SNAPSHOT_FORMAT = "apollo14.system_snapshot/1"
 SNAPSHOT_SIGFIGS = 9
@@ -595,17 +596,18 @@ def save_system_snapshot(
 def load_system_snapshot(path: Path | str) -> dict:
     """Rebuild the system described by a ``system.json`` snapshot.
 
-    Uses only the file: materials come from the stored n, k tables, not the
-    Atlas catalog. Returns a dict with ``system`` (:class:`OpticalSystem`),
+    Registered project materials (including N-BASF2 aliases) use their current
+    CSV data, consistently with optimization and export. Other materials use
+    the stored n, k tables without consulting the Atlas catalog.
+    Returns a dict with ``system`` (:class:`OpticalSystem`),
     ``projector`` (:class:`Projector`), ``fov_grid`` (:class:`FovGrid`) and the
     raw ``snapshot``.
     """
-    from atlas import Material
-
     from apollo14.elements.aperture import RectangularAperture
     from apollo14.elements.glass_block import GlassBlock, GlassFace
     from apollo14.elements.partial_mirror import PartialMirror
     from apollo14.elements.pupil import RectangularPupil
+    from apollo14.materials import material_from_name
     from apollo14.spectral import SpectralTable
     from apollo14.units import deg, mm, nm
 
@@ -614,7 +616,7 @@ def load_system_snapshot(path: Path | str) -> dict:
         raise ValueError(f"Not a {SYSTEM_SNAPSHOT_FORMAT} file: {path}")
 
     materials = {
-        name: Material.from_nk(name, table["wavelengths_nm"], table["n"], table["k"])
+        name: material_from_name(name, saved_table=table)
         for name, table in snapshot["materials"].items()}
 
     def vector(values, scale=1.0):

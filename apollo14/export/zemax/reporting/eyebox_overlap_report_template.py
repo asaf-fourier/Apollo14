@@ -37,19 +37,22 @@ svg { display: block; width: min(100%, 760px); height: auto; background: #0d1520
 .field-selector-panel { min-width: 0; padding: 14px; border: 1px solid #354c67; border-radius: 8px; background: #101a27; }
 .field-selector-panel h3 { margin: 0 0 12px; font-size: 1rem; }
 .field-selector-panel .note { margin-bottom: 0; }
+.field-selector-panel .field-label-help { margin: 0 0 12px; }
 .field-table-scroll { max-height: 510px; overflow: auto; }
 table { width: 100%; border-collapse: collapse; font-size: .86rem; white-space: nowrap; }
 th, td { border-bottom: 1px solid #2a3c53; padding: 8px; text-align: right; }
 th { color: #aebfd5; background: #1d2a3a; position: sticky; top: 0; }
 th:first-child, td:first-child { text-align: center; }
 th:nth-child(2), td:nth-child(2) { text-align: left; }
+.field-selector-label { display: block; cursor: pointer; }
 .overlap-geometry { margin-top: 16px; padding: 14px; border: 1px solid #354c67; border-radius: 8px; background: #101a27; }
 .overlap-geometry h3 { margin: 0 0 10px; font-size: 1rem; }
 .overlap-geometry p { margin: 6px 0; }
 .overlap-values { color: #edf5ff; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 14px; }
 .controls button { appearance: none; border: 1px solid #496682; border-radius: 6px; background: #22364b; color: #edf5ff; padding: 7px 12px; cursor: pointer; font: inherit; }
-.controls button:hover { background: #2c4863; }
+.controls button:hover:not(:disabled) { background: #2c4863; }
+.controls button:disabled { cursor: not-allowed; opacity: .45; }
 .controls label { display: inline-flex; align-items: center; gap: 7px; color: #d2deed; }
 .controls input, .field-selector { accent-color: #66c2ff; width: 16px; height: 16px; }
 .selection-summary { color: #9fb4cf; font-size: .88rem; }
@@ -84,16 +87,19 @@ code { color: #d3e6ff; }
       </div>
       <aside class="field-selector-panel" aria-labelledby="fieldSelectorTitle">
         <h3 id="fieldSelectorTitle">Per-field bounding polygons</h3>
+        <p class="note field-label-help"><code>fov_&lt;x&gt;_&lt;y&gt;</code> gives the x and y field angles in degrees. In each value, the first <code>p</code> means plus and the first <code>m</code> means minus; a later <code>p</code> is the decimal point. For example, <code>fov_p0p25_m0p5</code> means x = +0.25° and y = −0.5°.</p>
         <div class="controls">
           <button id="clearFields" type="button">Clear all</button>
           <button id="selectFields" type="button">Select all</button>
-          <label><input id="showFieldPoints" type="checkbox" checked> Show field points</label>
+          <button id="selectZeroFov" type="button" title="Show zero or the nearest available field">Zero</button>
+          <label><input id="showOnlySelected" type="checkbox"> Show only selected</label>
+          <label><input id="showFieldPoints" type="checkbox" checked> Show average field map</label>
           <span id="selectionSummary" class="selection-summary"></span>
         </div>
         <div class="field-table-scroll">
           <table><thead><tr><th>Show</th><th>Field</th></tr></thead><tbody id="fieldRows"></tbody></table>
         </div>
-        <p class="note">Selectors control the thin field polygons and point layers. The overlap polygon and contained quad always use every field. Point layers show the full positive-flux support, so sparse dots can appear outside the density-trimmed polygons.</p>
+        <p class="note">Selectors control the thin field polygons and averaged field-map layer. <strong>Show only selected</strong> starts with every field hidden and keeps at most one field active; selecting another field clears the previous selection. Turn it off to use independent field selections and the Clear all and Select all buttons. The map is the arithmetic mean of the selected PNG colors; every PNG uses the same detector flux scale. The overlap polygon and contained quad always use every field.</p>
       </aside>
     </div>
     <div class="overlap-geometry">
@@ -111,9 +117,13 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const FIELD_COLORS = ['#66c2ff', '#ffac6a', '#a8dc75', '#e69cff', '#ffe16a', '#4ee2ce', '#fd8297', '#b3a3ff', '#e4bd8b'];
 const MARGIN = {left: 72, right: 26, top: 26, bottom: 58};
 const FIELD_IMAGES = new Map((report.files.field_images || []).map(item => [item.field_index, item.image]));
+const ZERO_FOV_FIELD = ReportPlots.nearestZero(report.fields.map(field => ({
+  value:field, coordinates:[field.fov_x_deg, field.fov_y_deg],
+})))?.value;
 const visibleFieldIndices = new Set(report.fields.map(field => field.field_index));
 const fieldSelectors = new Map();
 let showFieldPoints = FIELD_IMAGES.size > 0;
+let showOnlySelected = false;
 
 function format(value, digits = 4) {
   if (value === null || value === undefined) return '—';
@@ -281,7 +291,7 @@ function drawAxes(svg, geometryValue) {
 function visibleFields() {
   return report.fields.filter(field => visibleFieldIndices.has(field.field_index));
 }
-function addFieldPointImages(svg, geometryValue) {
+function addAverageFieldMap(svg, geometryValue) {
   if (!showFieldPoints) return;
   const fields = visibleFields().filter(field => FIELD_IMAGES.has(field.field_index));
   if (!fields.length) return;
@@ -289,21 +299,23 @@ function addFieldPointImages(svg, geometryValue) {
   const x = geometryValue.x(detector.x_min); const y = geometryValue.y(detector.y_max);
   const width = geometryValue.x(detector.x_max) - x;
   const height = geometryValue.y(detector.y_min) - y;
-  const opacity = Math.max(.2, Math.min(.68, .85 / Math.sqrt(fields.length)));
+  const averageWeight = 1 / fields.length;
+  const averageGroup = svgNode('g', {style:'isolation:isolate;pointer-events:none'});
   fields.forEach(field => {
     const image = svgNode('image', {
       href: FIELD_IMAGES.get(field.field_index), x, y, width, height,
-      preserveAspectRatio: 'none', opacity,
+      preserveAspectRatio: 'none', opacity:averageWeight,
       transform: `translate(0 ${2 * y + height}) scale(1 -1)`,
     });
-    image.setAttribute('style', 'image-rendering:pixelated;mix-blend-mode:screen;pointer-events:none');
-    svg.appendChild(image);
+    image.setAttribute('style', 'image-rendering:pixelated;mix-blend-mode:plus-lighter');
+    averageGroup.appendChild(image);
   });
+  svg.appendChild(averageGroup);
 }
 function drawBoundingPolygonsAndContainedQuad() {
   const svg = document.getElementById('polygons'); svg.replaceChildren();
   const geometryValue = geometry(svg); drawAxes(svg, geometryValue);
-  addFieldPointImages(svg, geometryValue);
+  addAverageFieldMap(svg, geometryValue);
   visibleFields().forEach(field => {
     addSvgPolygon(svg, field.bounding_polygon, geometryValue, {stroke:FIELD_COLORS[field.field_index % FIELD_COLORS.length], width:2, opacity:.85});
   });
@@ -317,9 +329,20 @@ function drawBoundingPolygonsAndContainedQuad() {
 }
 function drawSelectedFields() {
   drawBoundingPolygonsAndContainedQuad();
+  const selected = report.fields.filter(field => visibleFieldIndices.has(field.field_index));
+  const detector = bounds(report.detector.bounding_rectangle);
+  ReportPlots.updateHeatmap({id:'polygons',
+    meanValues:ReportPlots.averageProfiles(selected.map(field => field.mean_over_x)),
+    xValues:[detector.x_min,detector.x_max], yValues:report.detector.pixel_y_center_mm,
+    yBounds:[detector.y_min,detector.y_max],
+    xLabel:'Detector local x (mm)', yLabel:'Detector local y (mm)',
+    valueLabel:report.display.field_profile_unit,
+    note:'Mean numeric flux of the selected fields; the map layer averages their displayed PNG colors.'});
 }
 
-// Selector state and one-time DOM population.
+// Every selection mutation refreshes the checkboxes, controls, and plot together.
+// This keeps the visible-index set authoritative in both multi-select and
+// show-only-selected modes.
 function addStat(label, value) {
   const item = document.createElement('div'); item.className = 'stat';
   const caption = document.createElement('span'); caption.textContent = label;
@@ -327,18 +350,62 @@ function addStat(label, value) {
   item.append(caption, result); document.getElementById('stats').appendChild(item);
 }
 function updateSelectionControls() {
-  document.getElementById('selectionSummary').textContent = `${visibleFieldIndices.size} of ${report.fields.length} fields shown`;
-  document.getElementById('clearFields').disabled = visibleFieldIndices.size === 0;
-  document.getElementById('selectFields').disabled = visibleFieldIndices.size === report.fields.length;
+  const summary = document.getElementById('selectionSummary');
+  if (showOnlySelected) {
+    const selectedField = report.fields.find(field => visibleFieldIndices.has(field.field_index));
+    summary.textContent = selectedField
+      ? `Only ${selectedField.field_index}: ${selectedField.source_label} shown`
+      : 'Select one field to show';
+  } else {
+    summary.textContent = `${visibleFieldIndices.size} of ${report.fields.length} fields shown`;
+  }
+  document.getElementById('clearFields').disabled = showOnlySelected || visibleFieldIndices.size === 0;
+  document.getElementById('selectFields').disabled = showOnlySelected || visibleFieldIndices.size === report.fields.length;
+  document.getElementById('selectZeroFov').disabled = !ZERO_FOV_FIELD || (
+    visibleFieldIndices.size === 1 && visibleFieldIndices.has(ZERO_FOV_FIELD.field_index)
+  );
 }
-function setAllFieldVisibility(visible) {
-  visibleFieldIndices.clear();
-  report.fields.forEach(field => {
-    if (visible) visibleFieldIndices.add(field.field_index);
-    const selector = fieldSelectors.get(field.field_index);
-    if (selector) selector.checked = visible;
+
+function syncFieldSelectors() {
+  fieldSelectors.forEach((selector, fieldIndex) => {
+    selector.checked = visibleFieldIndices.has(fieldIndex);
   });
-  updateSelectionControls(); drawSelectedFields();
+}
+
+function renderFieldSelection() {
+  syncFieldSelectors();
+  updateSelectionControls();
+  drawSelectedFields();
+}
+
+function replaceVisibleFields(fieldIndices) {
+  visibleFieldIndices.clear();
+  fieldIndices.forEach(fieldIndex => visibleFieldIndices.add(fieldIndex));
+  renderFieldSelection();
+}
+
+function setAllFieldVisibility(visible) {
+  const fieldIndices = visible ? report.fields.map(field => field.field_index) : [];
+  replaceVisibleFields(fieldIndices);
+}
+
+function setFieldVisibility(fieldIndex, visible) {
+  if (showOnlySelected && visible) {
+    replaceVisibleFields([fieldIndex]);
+    return;
+  }
+  if (visible) visibleFieldIndices.add(fieldIndex);
+  else visibleFieldIndices.delete(fieldIndex);
+  renderFieldSelection();
+}
+
+function setShowOnlySelected(enabled) {
+  showOnlySelected = enabled;
+  if (enabled) {
+    replaceVisibleFields([]);
+    return;
+  }
+  updateSelectionControls();
 }
 function populate() {
   document.title = report.title; document.getElementById('title').textContent = report.title;
@@ -359,18 +426,30 @@ function populate() {
     const row = document.createElement('tr');
     const selectorCell = document.createElement('td');
     const selector = document.createElement('input'); selector.type = 'checkbox'; selector.className = 'field-selector'; selector.checked = true;
+    selector.id = `fieldSelector${field.field_index}`;
     selector.setAttribute('aria-label', `Show field ${field.field_index}: ${field.source_label}`);
-    selector.addEventListener('change', () => {
-      if (selector.checked) visibleFieldIndices.add(field.field_index);
-      else visibleFieldIndices.delete(field.field_index);
-      updateSelectionControls(); drawSelectedFields();
-    });
+    selector.addEventListener('change', () => setFieldVisibility(field.field_index, selector.checked));
     fieldSelectors.set(field.field_index, selector); selectorCell.appendChild(selector); row.appendChild(selectorCell);
-    const fieldCell = document.createElement('td'); fieldCell.textContent = `${field.field_index}: ${field.source_label}`;
+    const fieldCell = document.createElement('td');
+    const fieldLabel = document.createElement('label'); fieldLabel.className = 'field-selector-label'; fieldLabel.htmlFor = selector.id;
+    fieldLabel.textContent = `${field.field_index}: ${field.source_label}`; fieldCell.appendChild(fieldLabel);
     row.appendChild(fieldCell); tbody.appendChild(row);
   });
   document.getElementById('clearFields').addEventListener('click', () => setAllFieldVisibility(false));
   document.getElementById('selectFields').addEventListener('click', () => setAllFieldVisibility(true));
+  const zeroFovButton = document.getElementById('selectZeroFov');
+  if (ZERO_FOV_FIELD) {
+    zeroFovButton.title = `Select zero or nearest available: (${format(ZERO_FOV_FIELD.fov_x_deg)}°, ${format(ZERO_FOV_FIELD.fov_y_deg)}°)`;
+    zeroFovButton.addEventListener('click', () => {
+      replaceVisibleFields([ZERO_FOV_FIELD.field_index]);
+      fieldSelectors.get(ZERO_FOV_FIELD.field_index).scrollIntoView({block:'nearest'});
+    });
+  } else {
+    zeroFovButton.title = 'No field-angle coordinates are available';
+  }
+  const onlySelectedToggle = document.getElementById('showOnlySelected');
+  onlySelectedToggle.checked = showOnlySelected;
+  onlySelectedToggle.addEventListener('change', () => setShowOnlySelected(onlySelectedToggle.checked));
   const pointsToggle = document.getElementById('showFieldPoints');
   pointsToggle.checked = showFieldPoints; pointsToggle.disabled = FIELD_IMAGES.size === 0;
   if (!FIELD_IMAGES.size) pointsToggle.title = 'No exported field PNG maps are available';
