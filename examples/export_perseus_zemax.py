@@ -78,7 +78,7 @@ COATING_DIR: Path | None = None
 
 # Sampling shared by the pupil, ambient detectors, and derived eyebox maps.
 # One pixel count sets both axes of every square detector scan.
-DETECTOR_SCAN_SHAPE = (400,) * 2
+DETECTOR_SCAN_SHAPE = (800,) * 2
 # Sample integer multiples of this step around zero, expanding outward to cover
 # the saved full FOV on each axis. Counts and directions follow the same grid.
 FOV_SAMPLE_STEP_DEG = 2.0
