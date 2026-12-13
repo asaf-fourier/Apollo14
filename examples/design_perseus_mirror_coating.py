@@ -112,8 +112,8 @@ NUM_WAVELENGTHS = 120               # target sample points across the band
 NUM_ANGLES = 5                      # AOI samples across the swept range
 
 # Alternating high/low-index films (DBR-style contrast) in GLASS.
-NUM_SEED_FILMS = 11                 # 11 films hold the display fit AND the suppression
-# NUM_SEED_FILMS = 15
+# NUM_SEED_FILMS = 11                 # 11 films hold the display fit AND the suppression
+NUM_SEED_FILMS = 15
 THICKNESS_BOUNDS_NM = (15.0, 200.0)
 
 
@@ -230,6 +230,12 @@ BALZERS = CoatingMaterials(
     low_index_material_path="balzers.SiO2",     # or "balzers.Al2O3"
 )
 
+OPTOWIDE = CoatingMaterials(
+    name="optowide",
+    high_index_material_path="optowide.Nb2O5",
+    low_index_material_path="optowide.SiO2",
+)
+
 # Tunable PLD films (LAM recipes): each film's index is a design variable.
 # - TiO2's index is its value at 550 nm. Measured recipes: 1.761, 2.395, 2.527,
 #   2.580. Above 2.527 the interpolation picks up the absorbing 2.580 recipe
@@ -247,8 +253,8 @@ PLD = CoatingMaterials(
     index_tolerance=0.005,
 )
 
-#COATING_MATERIALS = BALZERS         # ← switch to PLD for the tunable stack
-COATING_MATERIALS = PLD
+# COATING_MATERIALS = PLD         # ← switch to PLD for the tunable stack
+COATING_MATERIALS = OPTOWIDE
 
 # The targets are weak (~2%) partial mirrors, so the seed must start in a
 # low-reflectance basin. A QWOT H/L stack is a high reflector (seed Rs up to
