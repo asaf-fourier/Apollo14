@@ -11,8 +11,10 @@ import json
 
 if __package__:
     from .mirror_geometry_template import render_mirror_geometry_tab
+    from .system_side_view_template import render_system_side_view_tab
 else:
     from mirror_geometry_template import render_mirror_geometry_tab  # type: ignore[no-redef]
+    from system_side_view_template import render_system_side_view_tab  # type: ignore[no-redef]
 
 _CATEGORY_ORDER = (
     "chassis",
@@ -65,8 +67,9 @@ def render_model_description_html(
     model_tables = _render_model_tables(report, polygon_hrefs)
     summary_badges = _render_summary_badges(report)
     mirror_tab, mirror_panel = render_mirror_geometry_tab(
-        report.get("mirror_geometry")
+        report.get("mirror_geometry"), report.get("chassis_geometry", [])
     )
+    side_tab, side_panel = render_system_side_view_tab(report.get("system_side_view"))
 
     replacements = {
         "__LAYOUT_VERSION__": html.escape(str(layout_version), quote=True),
@@ -77,6 +80,8 @@ def render_model_description_html(
         "__CATEGORY_CONTROLS__": category_controls,
         "__MIRROR_TAB__": mirror_tab,
         "__MIRROR_PANEL__": mirror_panel,
+        "__SYSTEM_SIDE_TAB__": side_tab,
+        "__SYSTEM_SIDE_PANEL__": side_panel,
         "__WARNINGS__": warnings,
         "__MODEL_TABLES__": model_tables,
         "__SCENE_JSON__": scene_json,
@@ -495,6 +500,40 @@ canvas { display:block; width:100%; height:100%; touch-action:none; }
 .mirror-svg .mg-normal-label { fill:#176b34; font-size:11px; font-weight:600;
   paint-order:stroke; stroke:#fff; stroke-width:4px; }
 .mirror-face { fill:#f7be55; stroke:#8b5600; stroke-width:2; }
+.chassis-geometry { margin-top:28px; }
+.chassis-geometry>p { max-width:1040px; color:var(--muted); }
+.chassis-plot-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; }
+.chassis-plot-grid .mirror-svg text { font-size:14px; }
+.mg-chassis-face { fill:#e2ebf3; stroke:#4f7294; stroke-width:2; }
+.mg-physical.chassis { stroke:#4f7294; stroke-width:2; }
+.system-side-view>p { max-width:1150px; color:var(--muted); }
+.system-side-layout { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr); gap:16px; align-items:start; }
+.system-side-details { display:grid; gap:16px; min-width:0; }
+.chassis-angle-detail { margin-top:16px; }
+.chassis-angle-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
+.system-svg-scroll,.system-detail-scroll { overflow-x:auto; }
+.system-svg-scroll svg { min-width:680px; }
+.system-detail-scroll svg { min-width:560px; }
+.system-side-view .mirror-svg text { font-size:15px; }
+.system-side-view .mg-plane-label { font-size:13px; }
+.mg-projector { stroke:#7254b3; stroke-width:5; }
+.mg-projector-axis { stroke:#7254b3; stroke-width:2; stroke-dasharray:7 4; }
+.mg-pupil { stroke:#23856f; stroke-width:5; }
+.mg-aperture-frame { stroke:#c84c5a; stroke-width:6; }
+.mg-aperture-opening { stroke:#c84c5a; stroke-width:1.5; stroke-dasharray:3 5; }
+.mg-axis { stroke:#315b8a; stroke-width:1.5; }
+.mg-panto-angle { fill:none; stroke:#315b8a; stroke-width:2; }
+.mg-projector-angle { fill:none; stroke:#7254b3; stroke-width:2; }
+.mg-end-face { stroke:#9b4c1b; stroke-width:3; }
+.mg-end-angle { fill:none; stroke:#9b4c1b; stroke-width:2; }
+.mg-angle-leader { fill:none; stroke:#647383; stroke-width:1; }
+.system-side-view .mg-line-label { font-size:14px; font-weight:600; paint-order:stroke; stroke:#fff; stroke-width:4px; }
+.system-side-view .mg-angle-symbol { font-size:19px; font-weight:700; paint-order:stroke; stroke:#fff; stroke-width:4px; }
+.system-side-view .mg-projector-label { fill:#7254b3; font-weight:600; }
+.system-side-view .mg-pupil-label { fill:#23856f; font-weight:600; }
+.system-side-view .mg-aperture-label { fill:#a33844; font-weight:600; }
+.system-side-tables .subtable { margin-top:16px; }
+.system-side-tables p { color:var(--muted); }
 .mirror-data-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; margin-top:18px; }
 .mirror-data-grid .subtable { margin:0; }
 .mirror-data-grid h3 { margin-bottom:10px; }
@@ -527,6 +566,9 @@ td.unit { width:3.7rem; color:var(--muted); white-space:nowrap; }
   .mirror-figure.spacing-detail,.mirror-figure.face-detail { grid-column:auto; }
   .mirror-figure.angle-detail { grid-column:2; } }
 @media(max-width:1000px) { .drawings { grid-template-columns:1fr; }
+  .system-side-layout { grid-template-columns:minmax(0,1fr); }
+  .chassis-angle-grid { grid-template-columns:minmax(0,1fr); }
+  .chassis-plot-grid { grid-template-columns:1fr; }
   .mirror-intro { flex-direction:column; } .mirror-plot-grid { grid-template-columns:1fr 1fr; }
   .mirror-figure.full-stack { grid-row:span 2; } .mirror-figure.angle-detail { grid-column:auto; }
   .mirror-data-grid { grid-template-columns:1fr; } }
@@ -557,6 +599,7 @@ td.unit { width:3.7rem; color:var(--muted); white-space:nowrap; }
   <nav class="report-tabs" role="tablist" aria-label="Model report sections">
     <button id="tab-model-drawings" class="report-tab" type="button" role="tab"
       aria-selected="true" aria-controls="model-drawings">Model drawings</button>
+    __SYSTEM_SIDE_TAB__
     __MIRROR_TAB__
     <button id="tab-numeric-data" class="report-tab" type="button" role="tab"
       aria-selected="false" aria-controls="numeric-data" tabindex="-1">Numeric model data</button>
@@ -597,6 +640,7 @@ td.unit { width:3.7rem; color:var(--muted); white-space:nowrap; }
       </article>
     </section>
   </section>
+  __SYSTEM_SIDE_PANEL__
   __MIRROR_PANEL__
   <section class="numeric tab-panel" id="numeric-data" role="tabpanel" aria-labelledby="tab-numeric-data">
     <h2>Numeric model data</h2>

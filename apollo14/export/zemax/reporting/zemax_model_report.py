@@ -18,10 +18,12 @@ from pathlib import Path
 if __package__:  # Imported as part of Apollo14.
     from .html_plotting import REPORT_LAYOUT_VERSION
     from .mirror_geometry import calculate_mirror_geometry
+    from .system_side_view import build_system_side_view
     from .zemax_model_report_template import render_model_description_html
 else:  # Imported from the flat reporting directory in a generated bundle.
     from html_plotting import REPORT_LAYOUT_VERSION  # type: ignore[no-redef]
     from mirror_geometry import calculate_mirror_geometry  # type: ignore[no-redef]
+    from system_side_view import build_system_side_view  # type: ignore[no-redef]
     from zemax_model_report_template import (  # type: ignore[no-redef]
         render_model_description_html,
     )
@@ -91,11 +93,18 @@ def write_model_description_report(prescription, output_directory, model_directo
     )
 
     object_count = report["summary"]["object_count"]
-    if report["mirror_geometry"] is None:
+    dimensioned_parts = []
+    if report["mirror_geometry"] is not None:
+        dimensioned_parts.append("dimensioned mirror stack")
+    if report["chassis_geometry"]:
+        dimensioned_parts.append("dimensioned chassis")
+    if report["system_side_view"] is not None:
+        dimensioned_parts.append("system side view")
+    if not dimensioned_parts:
         detail = f"{object_count} objects · 2D/3D geometry and numeric input tables"
     else:
         detail = (
-            f"{object_count} objects · 2D/3D geometry, dimensioned mirror stack, "
+            f"{object_count} objects · 2D/3D geometry, {', '.join(dimensioned_parts)}, "
             "and numeric input tables"
         )
     return {
@@ -136,6 +145,14 @@ def build_model_description(prescription, model_directory=None):
     if not isinstance(analyses, dict):
         raise ValueError("Zemax prescription analyses must be a mapping.")
     mirror_geometry = calculate_mirror_geometry(analyses.get("mirror_geometry"))
+    chassis_geometry, chassis_warnings = _build_chassis_geometry(
+        objects, polygon_geometry, categories
+    )
+    try:
+        system_side_view = build_system_side_view(prescription, chassis_geometry)
+    except (KeyError, TypeError, ValueError) as error:
+        system_side_view = None
+        scene_warnings.append(f"Dimensioned system side view was omitted: {error}")
     counts = {}
     for category in categories.values():
         counts[category] = counts.get(category, 0) + 1
@@ -162,7 +179,9 @@ def build_model_description(prescription, model_directory=None):
         "polygon_geometry": polygon_geometry,
         "scene": scene,
         "mirror_geometry": mirror_geometry,
-        "warnings": polygon_warnings + scene_warnings,
+        "chassis_geometry": chassis_geometry,
+        "system_side_view": system_side_view,
+        "warnings": polygon_warnings + scene_warnings + chassis_warnings,
     }
 
 
@@ -345,6 +364,92 @@ def _build_scene(objects, polygon_geometry, categories):
         "category_colors": dict(_CATEGORY_COLORS),
         "objects": scene_objects,
     }, warnings
+
+
+def _build_chassis_geometry(objects, polygon_geometry, categories):
+    """Measure exported sheared blocks in their untilted local frame.
+
+    A block's face length excludes its end-face shear; the full local Y
+    envelope includes it. Pantoscopic tilt uses Perseus's sign convention:
+    positive pantoscopic tilt is a negative Zemax rotation about world X.
+    Other polygon shapes remain available in the general 2D/3D drawings.
+    """
+    geometries = []
+    warnings = []
+    for sequence_number, optical_object in enumerate(objects, start=1):
+        index = optical_object.get("index", sequence_number)
+        if categories[str(index)] != "chassis":
+            continue
+        file_name = optical_object.get("data", {}).get("polygon_file")
+        vertices = polygon_geometry.get(file_name, {}).get("vertices_local_mm", [])
+        if len(vertices) != 8:
+            continue
+        minimum = [min(point[axis] for point in vertices) for axis in range(3)]
+        maximum = [max(point[axis] for point in vertices) for axis in range(3)]
+        thickness = maximum[2] - minimum[2]
+        if thickness <= 0.0:
+            continue
+        # Saved world coordinates can be rounded before their inverse rotation.
+        # Allow one micrometre of corner noise when recognizing a sheared block.
+        tolerance = 1.0e-3
+        lower = [point for point in vertices if abs(point[2] - minimum[2]) <= tolerance]
+        upper = [point for point in vertices if abs(point[2] - maximum[2]) <= tolerance]
+        if len(lower) != 4 or len(upper) != 4:
+            continue
+        low_y = min(point[1] for point in lower)
+        high_y = max(point[1] for point in lower)
+        length = high_y - low_y
+        width = maximum[0] - minimum[0]
+        shear_y = sum(point[1] for point in upper) / 4.0 - (low_y + high_y) / 2.0
+        expected = [
+            [x, y + offset, z]
+            for z, offset in ((minimum[2], 0.0), (maximum[2], shear_y))
+            for x in (minimum[0], maximum[0])
+            for y in (low_y, high_y)
+        ]
+        if min(width, length) <= 0.0 or not all(
+            sum(
+                all(abs(point[axis] - corner[axis]) <= tolerance for axis in range(3))
+                for point in vertices
+            ) == 1
+            for corner in expected
+        ):
+            continue
+        try:
+            tilt = _triple(optical_object.get("tilt_deg", [0.0, 0.0, 0.0]), "tilt_deg")
+        except ValueError as error:
+            warnings.append(f"Object {index} chassis dimensions were omitted: {error}")
+            continue
+        if abs(tilt[1]) > 1.0e-8 or abs(tilt[2]) > 1.0e-8:
+            warnings.append(
+                f"Object {index} chassis dimensions were omitted: pantoscopic tilt "
+                "requires a chassis rotation about world X only."
+            )
+            continue
+        geometries.append({
+            "object_index": index,
+            "name": _object_name(optical_object),
+            "polygon_file": file_name,
+            "width_mm": width,
+            "length_mm": length,
+            "thickness_mm": thickness,
+            "shear_y_mm": shear_y,
+            "local_y_extent_mm": length + abs(shear_y),
+            "end_face_edge_mm": math.hypot(thickness, shear_y),
+            "prism_angle_deg": math.degrees(math.atan2(-shear_y, thickness)) if shear_y else 0.0,
+            "end_face_to_chassis_deg": math.degrees(math.atan2(thickness, abs(shear_y))),
+            "pantoscopic_tilt_deg": -tilt[0] if tilt[0] else 0.0,
+            "tilt_x_deg": tilt[0],
+            "drawing": {
+                "cross_section_zy_mm": [
+                    [minimum[2], low_y],
+                    [minimum[2], high_y],
+                    [maximum[2], high_y + shear_y],
+                    [maximum[2], low_y + shear_y],
+                ],
+            },
+        })
+    return geometries, warnings
 
 
 def _drawable_object(optical_object, by_index, polygon_geometry, category):

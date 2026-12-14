@@ -1,4 +1,4 @@
-"""Inline SVG presentation for the model report's mirror-geometry tab."""
+"""Inline SVG presentation for the model report's mirror and chassis tab."""
 
 import html
 import math
@@ -8,27 +8,36 @@ import math
 # mapping; the presentation layer does not carry a nominal Perseus dimension.
 
 
-def render_mirror_geometry_tab(geometry):
+def render_mirror_geometry_tab(geometry, chassis_geometry=()):
     """Return the tab button and panel HTML for calculated geometry."""
-    if geometry is None:
+    if geometry is None and not chassis_geometry:
         return "", ""
+    label = "Mirror geometry"
+    if chassis_geometry:
+        label = "Mirror and chassis geometry" if geometry is not None else "Chassis geometry"
     button = (
         '<button id="tab-mirror-geometry" class="report-tab" type="button" '
         'role="tab" aria-selected="false" aria-controls="mirror-geometry" '
-        'tabindex="-1">Mirror geometry</button>'
+        f'tabindex="-1">{label}</button>'
     )
+    content = ""
+    if geometry is not None:
+        content = (
+            _render_intro(geometry)
+            + '<div class="mirror-plot-grid">'
+            + _render_full_stack(geometry)
+            + _render_adjacent_detail(geometry)
+            + _render_spacing_detail(geometry)
+            + _render_angle_detail(geometry)
+            + _render_face_detail(geometry)
+            + "</div>"
+            + _render_geometry_tables(geometry)
+        )
     panel = (
         '<section id="mirror-geometry" class="tab-panel mirror-geometry" '
         'role="tabpanel" aria-labelledby="tab-mirror-geometry">'
-        + _render_intro(geometry)
-        + '<div class="mirror-plot-grid">'
-        + _render_full_stack(geometry)
-        + _render_adjacent_detail(geometry)
-        + _render_spacing_detail(geometry)
-        + _render_angle_detail(geometry)
-        + _render_face_detail(geometry)
-        + "</div>"
-        + _render_geometry_tables(geometry)
+        + content
+        + "".join(_render_chassis_geometry(item) for item in chassis_geometry)
         + "</section>"
     )
     return button, panel
@@ -398,7 +407,7 @@ def _render_angle_detail(geometry):
     return _figure(
         "angle-detail",
         "D · Chassis-relative angles",
-        "Final world angles are intentionally omitted; both values are relative",
+        "Mirror-plane and mirror-normal angles relative to the chassis plane",
         "".join(parts),
     )
 
@@ -505,6 +514,145 @@ def _geometry_table(title, rows):
     )
 
 
+def _render_chassis_geometry(geometry):
+    linear_rows = [
+        ("Width (local X)", _length(geometry["width_mm"]), "mm"),
+        ("Main-face length (local Y)", _length(geometry["length_mm"]), "mm"),
+        ("Thickness (local Z)", _length(geometry["thickness_mm"]), "mm"),
+        ("End-face shear (signed ΔY from −Z to +Z)", _length(geometry["shear_y_mm"]), "mm"),
+        ("Overall local Y extent", _length(geometry["local_y_extent_mm"]), "mm"),
+        ("Slanted end-face edge", _length(geometry["end_face_edge_mm"]), "mm"),
+    ]
+    angular_rows = [
+        ("Prism angle (end face from local Z)", _angle(geometry["prism_angle_deg"]), "deg"),
+        ("End face to chassis plane (acute angle)", _angle(geometry["end_face_to_chassis_deg"]), "deg"),
+        ("Pantoscopic tilt", _angle(geometry["pantoscopic_tilt_deg"]), "deg"),
+        ("Zemax rotation about world X", _angle(geometry["tilt_x_deg"]), "deg"),
+    ]
+    return (
+        '<section class="chassis-geometry"><h2>Dimensioned 2D chassis geometry</h2>'
+        '<p>Object {} · {}. Dimensions come from <code>{}</code>; the full '
+        'main-face length includes any projector-side extension. The prism '
+        'angle describes the end-face slope in the local frame. Pantoscopic '
+        'tilt is the negative of the chassis rotation about world X in '
+        '<code>prescription.json</code>.</p>'
+        '<div class="chassis-plot-grid">{}{}{}</div>'
+        '<div class="mirror-data-grid">{}{}</div></section>'
+    ).format(
+        html.escape(str(geometry["object_index"])),
+        html.escape(geometry["name"]),
+        html.escape(geometry["polygon_file"]),
+        _render_chassis_face(geometry),
+        _render_chassis_section(geometry),
+        _render_pantoscopic_tilt(geometry),
+        _geometry_table("Chassis linear dimensions", linear_rows),
+        _geometry_table("Chassis angular dimensions", angular_rows),
+    )
+
+
+def _render_chassis_face(geometry):
+    width, height = 520.0, 500.0
+    prefix = f'chassis-face-{geometry["object_index"]}'
+    scale = min(240.0 / geometry["width_mm"], 280.0 / geometry["length_mm"])
+    face_width = geometry["width_mm"] * scale
+    face_length = geometry["length_mm"] * scale
+    left, top = 240.0 - face_width / 2.0, 250.0 - face_length / 2.0
+    right, bottom = left + face_width, top + face_length
+    parts = [_svg_open(prefix, width, height, "Dimensioned chassis main face")]
+    parts.append(_polyline([(left, top), (right, top), (right, bottom), (left, bottom), (left, top)], "chassis-face"))
+    parts.extend(_extension_lines((left, top), (left, top - 35.0), (right, top), (right, top - 35.0)))
+    parts.append(_dimension(prefix, (left, top - 35.0), (right, top - 35.0),
+                            ["width (local X)", f'{_length(geometry["width_mm"])} mm'], 240.0, top - 65.0))
+    parts.extend(_extension_lines((right, top), (right + 25.0, top), (right, bottom), (right + 25.0, bottom)))
+    parts.append(_dimension(prefix, (right + 25.0, top), (right + 25.0, bottom),
+                            ["length (local Y)", f'{_length(geometry["length_mm"])} mm'], right + 40.0, 245.0, anchor="start"))
+    parts.append(_text(240.0, 245.0, ["main chassis face"], "middle", "plane-label"))
+    parts.append(_text(width / 2.0, height - 35.0, ["Local +X →    Local +Y ↑"], "middle", "plane-label"))
+    parts.append(_svg_close())
+    return _figure("chassis-face-detail", "F · Chassis main face", "Width and full main-face length in the untilted local frame", "".join(parts))
+
+
+def _render_chassis_section(geometry):
+    width, height = 640.0, 500.0
+    prefix = f'chassis-section-{geometry["object_index"]}'
+    points = geometry["drawing"]["cross_section_zy_mm"]
+    transform, _ = _fit_transform(points, 360.0, height, 90.0, 105.0)
+    corners = [transform(point) for point in points]
+    low_left, top_left, top_right, low_right = corners
+    parts = [_svg_open(prefix, width, height, "Dimensioned chassis cross-section")]
+    parts.append(_polyline([*corners, corners[0]], "chassis-face"))
+    length_x = low_left[0] - 30.0
+    parts.extend(_extension_lines(top_left, (length_x, top_left[1]), low_left, (length_x, low_left[1])))
+    parts.append(_dimension(prefix, (length_x, top_left[1]), (length_x, low_left[1]),
+                            ["face length", f'{_length(geometry["length_mm"])} mm'], 16.0, height / 2.0, anchor="start"))
+    thickness_y = height - 70.0
+    parts.extend(_extension_lines(low_left, (low_left[0], thickness_y), low_right, (low_right[0], thickness_y)))
+    parts.append(_dimension(prefix, (low_left[0], thickness_y), (low_right[0], thickness_y),
+                            ["thickness (local Z)", f'{_length(geometry["thickness_mm"])} mm'], 180.0, thickness_y + 20.0))
+    parts.append(_line(top_left, (top_left[0] + 95.0, top_left[1]), "construction"))
+    prism_angle = geometry["prism_angle_deg"]
+    if abs(prism_angle) > 1.0e-9:
+        start, end = sorted((-prism_angle, 0.0))
+        parts.append(_angle_arc(top_left, 55.0, start, end, "mirror-angle"))
+        shear_x = top_right[0] + 40.0
+        parts.extend(_extension_lines(top_left, (shear_x, top_left[1]), top_right, (shear_x, top_right[1])))
+        parts.append(_dimension(prefix, (shear_x, top_left[1]), (shear_x, top_right[1]),
+                                ["|ΔY|"], shear_x + 12.0, (top_left[1] + top_right[1]) / 2.0, anchor="start"))
+    parts.append(_label_box(355.0, 155.0, [
+        "End-face shear |ΔY|",
+        f'{_length(abs(geometry["shear_y_mm"]))} mm',
+        "",
+        "Prism angle from local Z",
+        f'{_angle(prism_angle)}°',
+        "",
+        "End face ↔ chassis plane (acute)",
+        f'{_angle(geometry["end_face_to_chassis_deg"])}°',
+    ], "angle-box"))
+    parts.append(_text(490.0, height - 35.0, ["Local +Z →    Local +Y ↑"], "middle", "plane-label"))
+    parts.append(_svg_close())
+    return _figure("chassis-section-detail", "G · Chassis cross-section", "Local Y–Z section: thickness, end-face shear, and prism angles", "".join(parts))
+
+
+def _render_pantoscopic_tilt(geometry):
+    width, height = 640.0, 500.0
+    prefix = f'chassis-tilt-{geometry["object_index"]}'
+    points = geometry["drawing"]["cross_section_zy_mm"]
+    mid_z = sum(point[0] for point in points) / len(points)
+    mid_y = sum(point[1] for point in points) / len(points)
+    rotation = math.radians(geometry["tilt_x_deg"])
+    cosine, sine = math.cos(rotation), math.sin(rotation)
+    world_points = [
+        [(z - mid_z) * cosine + (y - mid_y) * sine,
+         (y - mid_y) * cosine - (z - mid_z) * sine]
+        for z, y in points
+    ]
+    transform, _ = _fit_transform(world_points, 360.0, height, 100.0, 110.0)
+    origin = transform([0.0, 0.0])
+    corners = [transform(point) for point in world_points]
+    parts = [_svg_open(prefix, width, height, "Chassis pantoscopic tilt in world Y–Z")]
+    parts.append(_polyline([*corners, corners[0]], "chassis-face"))
+    parts.append(_line(origin, (origin[0], 45.0), "construction"))
+    parts.append(_line(origin, (origin[0] + 140.0, origin[1]), "construction"))
+    chassis_end = (origin[0] + 175.0 * sine, origin[1] - 175.0 * cosine)
+    parts.append(_line(origin, chassis_end, "physical chassis"))
+    tilt = geometry["pantoscopic_tilt_deg"]
+    if abs(tilt) > 1.0e-9:
+        start, end = sorted((90.0, 90.0 + tilt))
+        parts.append(_angle_arc(origin, 100.0, start, end, "mirror-angle"))
+    parts.append(_text(origin[0] + 8.0, 38.0, ["world +Y"], "start", "plane-label"))
+    parts.append(_text(origin[0] + 110.0, origin[1] + 20.0, ["world +Z"], "middle", "plane-label"))
+    parts.append(_text(180.0, height - 55.0, ["Chassis +Y tilts with respect to world +Y"], "middle", "plane-label"))
+    parts.append(_label_box(355.0, 155.0, [
+        "Pantoscopic tilt",
+        f'{_angle(tilt)}°',
+        "",
+        "Zemax rotation about world X",
+        f'{_angle(geometry["tilt_x_deg"])}°',
+    ], "angle-box"))
+    parts.append(_svg_close())
+    return _figure("pantoscopic-detail", "H · Pantoscopic tilt", "World Y–Z view with the chassis rotation applied", "".join(parts))
+
+
 def _centered_pair(geometry):
     centers = [list(point) for point in geometry["drawing"]["centers_uv_mm"][:2]]
     top = [list(point) for point in geometry["drawing"]["top_tips_uv_mm"][:2]]
@@ -538,10 +686,10 @@ def _fit_transform(points, width, height, padding_x, padding_y):
     return transform, scale
 
 
-def _svg_open(prefix, width, height):
+def _svg_open(prefix, width, height, label="Dimensioned mirror geometry"):
     return (
         f'<svg class="mirror-svg" viewBox="0 0 {_number(width)} {_number(height)}" role="img" '
-        'aria-label="Dimensioned mirror geometry">'
+        f'aria-label="{html.escape(label, quote=True)}">'
         f'<defs><marker id="{prefix}-arrow" markerWidth="8" markerHeight="8" '
         'refX="4" refY="4" orient="auto-start-reverse" markerUnits="strokeWidth">'
         '<path d="M 0 0 L 8 4 L 0 8 z"></path></marker></defs>'

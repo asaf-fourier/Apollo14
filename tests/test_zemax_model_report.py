@@ -1,6 +1,7 @@
 """Tests for the portable prescription-based Zemax model description."""
 
 import json
+import math
 
 import pytest
 
@@ -161,6 +162,26 @@ def _mirror_geometry_spec():
     )
 
 
+def _write_chassis_polygon(path, shear_y=-1.0):
+    # An offset 16 × 24 × 3 mm block: overall Y extent differs from face length.
+    vertices = [
+        [-3.0, 2.0, -4.0], [13.0, 2.0, -4.0],
+        [13.0, 26.0, -4.0], [-3.0, 26.0, -4.0],
+        [-3.0, 2.0 + shear_y, -1.0], [13.0, 2.0 + shear_y, -1.0],
+        [13.0, 26.0 + shear_y, -1.0], [-3.0, 26.0 + shear_y, -1.0],
+    ]
+    lines = [
+        f"V {number} {x} {y} {z}"
+        for number, (x, y, z) in enumerate(vertices, start=1)
+    ]
+    lines.extend([
+        "R 1 2 3 4 0 1", "R 5 8 7 6 0 2",
+        "R 1 4 8 5 0 3", "R 2 6 7 3 0 4",
+        "R 1 5 6 2 0 5", "R 4 3 7 8 0 6",
+    ])
+    path.write_text("\n".join(lines) + "\n")
+
+
 def test_model_report_writes_drawings_complete_tables_and_index_link(tmp_path):
     _write_polygon(tmp_path / "chassis.POB")
     output = tmp_path / "out"
@@ -249,6 +270,7 @@ def test_model_report_exposes_missing_polygon_geometry_instead_of_inventing_it(t
     assert report["polygon_geometry"]["chassis.POB"]["vertices_local_mm"] == []
     assert all(item["index"] != 1 for item in report["scene"]["objects"])
     assert report["summary"]["drawable_object_count"] == 3
+    assert report["chassis_geometry"] == []
 
 
 def test_mirror_geometry_tab_uses_one_validated_source_for_svg_tables_and_json(
@@ -305,3 +327,80 @@ def test_mirror_geometry_rejects_incomplete_or_nonphysical_inputs():
     invalid["mirror_tip_plane_separation_mm"] = 0.0
     with pytest.raises(ValueError, match="must be positive"):
         calculate_mirror_geometry(invalid)
+
+
+@pytest.mark.parametrize("shear_y, tilt_x", [(-1.0, -12.0), (0.0, 0.0), (1.0, 8.0)])
+def test_chassis_dimensions_use_local_faces_and_prescription_tilt(tmp_path, shear_y, tilt_x):
+    _write_chassis_polygon(tmp_path / "chassis.POB", shear_y)
+    prescription = _prescription()
+    prescription["objects"][0]["tilt_deg"] = [tilt_x, 0.0, 0.0]
+    report = build_model_description(prescription, tmp_path)
+
+    assert report["warnings"] == []
+    geometry, = report["chassis_geometry"]
+    assert geometry["width_mm"] == pytest.approx(16.0)
+    assert geometry["length_mm"] == pytest.approx(24.0)
+    assert geometry["thickness_mm"] == pytest.approx(3.0)
+    assert geometry["shear_y_mm"] == pytest.approx(shear_y)
+    assert geometry["local_y_extent_mm"] == pytest.approx(24.0 + abs(shear_y))
+    assert geometry["end_face_edge_mm"] == pytest.approx(math.sqrt(9.0 + shear_y ** 2))
+    assert geometry["prism_angle_deg"] == pytest.approx(math.degrees(math.atan(-shear_y / 3.0)))
+    assert geometry["end_face_to_chassis_deg"] == pytest.approx(90.0 - abs(geometry["prism_angle_deg"]))
+    assert geometry["pantoscopic_tilt_deg"] == pytest.approx(-tilt_x)
+    assert geometry["tilt_x_deg"] == tilt_x
+    assert geometry["drawing"]["cross_section_zy_mm"] == [
+        [-4.0, 2.0], [-4.0, 26.0], [-1.0, 26.0 + shear_y], [-1.0, 2.0 + shear_y],
+    ]
+    assert report["prescription"] == prescription
+
+
+@pytest.mark.parametrize("include_mirrors", [True, False])
+def test_chassis_drawings_and_tables_are_in_the_dimensioned_geometry_tab(tmp_path, include_mirrors):
+    _write_chassis_polygon(tmp_path / "chassis.POB")
+    prescription = _prescription()
+    prescription["objects"][0]["tilt_deg"] = [-12.0, 0.0, 0.0]
+    if include_mirrors:
+        prescription["analyses"]["mirror_geometry"] = _mirror_geometry_spec().as_dict()
+    output = tmp_path / "out"
+    record = write_model_description_report(prescription, output, tmp_path)
+    page = (output / record["html"]).read_text()
+    report = json.loads((output / record["json"]).read_text())
+
+    assert "dimensioned chassis" in record["detail"]
+    assert 'id="tab-mirror-geometry"' in page
+    assert "Dimensioned 2D chassis geometry" in page
+    assert ("Mirror and chassis geometry" in page) == include_mirrors
+    assert "F · Chassis main face" in page
+    assert "G · Chassis cross-section" in page
+    assert "H · Pantoscopic tilt" in page
+    assert "Chassis linear dimensions" in page
+    assert "Chassis angular dimensions" in page
+    assert "Prism angle" in page
+    assert "12.000°" in page
+    assert "-12.000°" in page
+    for key in ("width_mm", "length_mm", "thickness_mm"):
+        assert f'{report["chassis_geometry"][0][key]:.6f} mm' in page
+
+
+def test_chassis_recognition_tolerates_rounded_export_vertices_but_rejects_other_shapes(tmp_path):
+    polygon = tmp_path / "chassis.POB"
+    _write_chassis_polygon(polygon)
+    original = polygon.read_text()
+    polygon.write_text(original.replace("V 7 13.0 25.0 -1.0", "V 7 13.0 25.00005 -0.99999"))
+    report = build_model_description(_prescription(), tmp_path)
+    geometry, = report["chassis_geometry"]
+    assert geometry["thickness_mm"] == pytest.approx(3.0, abs=1.0e-4)
+    assert geometry["shear_y_mm"] == pytest.approx(-1.0, abs=1.0e-4)
+
+    polygon.write_text(original.replace("V 7 13.0 25.0 -1.0", "V 7 13.0 23.0 -1.0"))
+    assert build_model_description(_prescription(), tmp_path)["chassis_geometry"] == []
+
+
+def test_chassis_does_not_report_general_euler_rotation_as_pantoscopic_tilt(tmp_path):
+    _write_chassis_polygon(tmp_path / "chassis.POB")
+    prescription = _prescription()
+    prescription["objects"][0]["tilt_deg"] = [-7.0, 10.0, 0.0]
+    report = build_model_description(prescription, tmp_path)
+
+    assert report["chassis_geometry"] == []
+    assert "rotation about world X only" in report["warnings"][0]

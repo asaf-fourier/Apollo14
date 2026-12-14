@@ -76,6 +76,8 @@ PORTABLE_REPORT_MODULES = (
     "zemax_eyebox_hit_angles.py",
     "mirror_geometry.py",
     "mirror_geometry_template.py",
+    "system_side_view.py",
+    "system_side_view_template.py",
     "zemax_model_report_template.py",
     "zemax_model_report.py",
     # Public façade and the remaining derived reports.
