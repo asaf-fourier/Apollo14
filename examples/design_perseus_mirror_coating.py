@@ -24,24 +24,28 @@ mirror in the stack**, hands Atlas everything it needs to find its coating:
   one of the :class:`CoatingMaterials` presets (``BALZERS``: fixed-dispersion
   Nb2O5/SiO2; ``PLD``: tunable TiO2/Al2O3 whose film indices are optimized too);
 - **angular suppression** — besides matching ``R(λ)`` for s light at the
-  display angles, each coating keeps Rp low there and keeps unpolarized
-  reflection low at ``SUPPRESSION_REGIONS`` (10–36° by default: the last
-  reflection of the TIR ghosts traced in ``visualize_perseus_sun.py``), via an
-  Atlas ``MultiTarget``. ``MONITORED_REGIONS`` (60–75°, the ghosts' first
-  reflection) are reported but not optimized.
+  display angles, each coating keeps unpolarized reflection low at
+  ``SUPPRESSION_REGIONS`` (10–36° and 60–75° by default: the last and first
+  reflections of the TIR ghosts traced in ``visualize_perseus_sun.py``), via an
+  Atlas ``MultiTarget``. Display Rp is not optimized, only reported.
+  ``MONITORED_REGIONS`` are reported but not optimized (none by default).
 
-Each mirror is designed in stages: basin hopping on the display alone, then
-warm-started basin hopping through ``SUPPRESSION_WEIGHT_RAMP`` up to
+The first mirror is designed in stages: basin hopping on the display alone,
+then warm-started basin hopping through ``SUPPRESSION_WEIGHT_RAMP`` up to
 ``SUPPRESSION_WEIGHT``, then a robust L-BFGS polish under the ±1% thickness
-tolerance. Each design then gets:
+tolerance. With ``WARM_START_FROM_PREVIOUS`` every later mirror starts from the
+previous mirror's design and runs only the final-weight stage and the polish
+(``examples/sweep_coating_film_count.py`` sweeps ``NUM_SEED_FILMS`` on one
+mirror). Each design then gets:
 
 - an **angular report** — R(λ, θ) over 0–85° for s, p and unpolarized light,
   display Rs per LED color, worst / mean reflectance per suppression region
   (and where it sits), the two-reflection ghost product, and the unconstrained
   angles below the first region; printed, saved in the JSON, and plotted;
 - a **tolerance analysis** — scrambled-Sobol Monte Carlo of bounded ±1%
-  thickness and Gaussian index errors, scoring display Rs (yield) and the
-  worst suppressed reflectance (percentiles).
+  thickness and Gaussian index errors, scoring display Rs (yield, judged on
+  the wavelengths ``TOLERANCE_SPEC_WAVELENGTHS`` selects; projector-weighted
+  RMS) and the worst suppressed reflectance (percentiles).
 
 The whole run is written to a single consolidated JSON holding the **system +
 mirror state**, the **design parameters**, and the **per-mirror results**
@@ -59,6 +63,7 @@ Run::
 
 # Atlas must precede JAX here, so this intentionally differs from isort order.
 # ruff: noqa: I001
+import copy
 import json
 import time
 from contextlib import contextmanager, nullcontext
@@ -230,6 +235,17 @@ BALZERS = CoatingMaterials(
     low_index_material_path="balzers.SiO2",     # or "balzers.Al2O3"
 )
 
+# Fixed-dispersion Balzers Nb2O5/Al2O3. SiO2 (n ≈ 1.47) in BASF2 glass
+# (n ≈ 1.67) is above its critical angle from ~62° up, so every SiO2 film
+# becomes a frustrated-TIR barrier across the 60–75° ghost band. Al2O3
+# (n ≈ 1.65) keeps propagating up to ~81°, at the cost of lower contrast
+# against Nb2O5 (more films for the same display fit).
+BALZERS_AL2O3 = CoatingMaterials(
+    name="balzers_al2o3",
+    high_index_material_path="balzers.Nb2O5",
+    low_index_material_path="balzers.Al2O3",
+)
+
 OPTOWIDE = CoatingMaterials(
     name="optowide",
     high_index_material_path="optowide.Nb2O5",
@@ -254,7 +270,8 @@ PLD = CoatingMaterials(
 )
 
 # COATING_MATERIALS = PLD         # ← switch to PLD for the tunable stack
-COATING_MATERIALS = OPTOWIDE
+# COATING_MATERIALS = OPTOWIDE    # Nb2O5/SiO2: SiO2 TIR caps 60–75° at ~17–23%
+COATING_MATERIALS = BALZERS_AL2O3   # no SiO2 TIR in the 60–75° band
 
 # The targets are weak (~2%) partial mirrors, so the seed must start in a
 # low-reflectance basin. A QWOT H/L stack is a high reflector (seed Rs up to
@@ -277,6 +294,14 @@ ROBUST_OPTIMIZATION_SAMPLES = 32
 TOLERANCE_VALIDATION_SAMPLES = 1024
 TOLERANCE_VALIDATION_BATCH_SIZE = 64
 TOLERANCE_MAX_RS_ERROR = 0.01
+# Where the display spec (max |Rs − target| ≤ TOLERANCE_MAX_RS_ERROR) is judged:
+#   "emission" — only display samples where the panel emits ≥ EMISSION_THRESHOLD
+#                of peak (the band margins are fitted but not judged: an error
+#                where almost no light is emitted is invisible);
+#   "all"      — every display sample, margins included (the old behavior).
+# The projector-weighted RMS error is reported either way. The visible effect
+# on the eyebox (brightness/color) comes from examples/analyze_perseus_coating.py.
+TOLERANCE_SPEC_WAVELENGTHS = "emission"
 TOLERANCE_RANDOM_SEED = 42
 
 # Optimizer budget PER MIRROR. BH_MAX_ITERATIONS is the display-only stage.
@@ -308,30 +333,43 @@ RAMP_STEPSIZE = 0.05                # suppression ramp + final-weight stages
 BH_TEMPERATURE = 1e-5
 POLISH_MAX_ITERATIONS = 100
 
+# ── Warm start between mirrors ──────────────────────────────────────────────
+# The per-mirror targets are close (flat 5.4–9.1%, rising down the stack) and
+# independent runs kept rediscovering the same stack (2026-12-17: mirrors 4, 6
+# and 7 converged to one design), while mirror 1 fell into a worse basin. With
+# a warm start, each mirror after the first starts from the previous mirror's
+# final design (in MIRROR_INDICES order) and runs only the final-weight stage
+# for WARM_START_HOPS small hops, then the robust polish — skipping the
+# display-only search and the ramp. WARM_START_COMPARE_FRESH additionally runs
+# the full fresh pipeline per mirror and keeps whichever robust merit is lower
+# (guards against chaining a mediocre basin, at ~2× the run time).
+WARM_START_FROM_PREVIOUS = True
+WARM_START_HOPS = 16
+WARM_START_COMPARE_FRESH = False
+
 # ── Angular suppression (ghosts / see-through) ──────────────────────────────
 # Each mirror is a MultiTarget design:
 #   display Rs  — match the optimizer's R(λ) for s light at the display AOI band;
-#   display Rp  — keep p low there (ambient in the FOV is unpolarized);
 #   suppression — unpolarized R as low as possible at SUPPRESSION_REGIONS.
+# Display Rp is not a target (it is still reported in the angular summary).
 # The regions come from the sun-ray ghost trace (visualize_perseus_sun.py):
 # ghosts that TIR off a chassis face reach the eye via a last mirror reflection
 # at ~25–36° after a first one at ~66–73°. The angles between them and the
 # display band are unconstrained guard bands.
 DISPLAY_WAVELENGTHS = "led_bands"   # "led_bands" (emission bands only) | "full" (420–680)
 EMISSION_THRESHOLD = 0.10           # led_bands: radiance ≥ this fraction of peak…
-BAND_MARGIN_NM = 10.0               # …widened by this margin…
+# …widened by this margin (covers LED shifts with temperature/drive/binning).
+# 10 nm reached 426/659 nm where the panel emits ~2.5% of peak, and those
+# samples carried the worst display errors (2026-12-17 run); 5 nm drops them.
+BAND_MARGIN_NM = 5.0
 DISPLAY_STEP_NM = 3                 # …sampled every this many nm
-DISPLAY_RP_WEIGHT = 0.3
 SUPPRESSION_REGIONS = [
     dict(name="suppress 10-36°", angles_deg=(10.0, 36.0), num_angles=14),
+    dict(name="suppress 60-75°", angles_deg=(60.0, 75.0), num_angles=16),
 ]
 # Regions that are measured in the angular report (and its ghost product) but
-# NOT optimized. The ghost's first reflection at ~66–73° is left free so the
-# films can concentrate on the last (10–36°) reflection; move this entry back
-# into SUPPRESSION_REGIONS to suppress it again.
-MONITORED_REGIONS = [
-    dict(name="monitor 60-75°", angles_deg=(60.0, 75.0), num_angles=16),
-]
+# NOT optimized. Move an entry here from SUPPRESSION_REGIONS to leave it free.
+MONITORED_REGIONS = []
 SUPPRESSION_NUM_WAVELENGTHS = 40
 SUPPRESSION_AGGREGATE = "soft_max"  # a ghost is as visible as its worst angle
 # An unsuppressed region's loss (~R² ≈ 0.25) dwarfs the display loss (~5e-5),
@@ -576,16 +614,13 @@ def _seed_layers(materials: CoatingMaterials, thickness_high, thickness_low,
 
 def build_mirror_target(target_wavelengths_nm, target_reflectance, aoi_range,
                         band_nm, sampling, suppression_weight) -> MultiTarget:
-    """Display Rs (match R(λ)) + display Rp (≤ 0) + suppression regions (≤ 0)."""
+    """Display Rs (match R(λ)) + suppression regions (≤ 0)."""
     def target_curve(wavelength_nm):
         return float(np.interp(wavelength_nm, target_wavelengths_nm, target_reflectance))
 
     regions = [
         Target(angles=aoi_range, num_angles=NUM_ANGLES, polarization=POLARIZATION,
                reflectance=target_curve, name="display Rs", **sampling),
-        Target(wavelengths=band_nm, num_wavelengths=SUPPRESSION_NUM_WAVELENGTHS,
-               angles=aoi_range, num_angles=3, polarization="p", reflectance=0.0,
-               goal="at_most", weight=DISPLAY_RP_WEIGHT, name="display Rp"),
     ]
     for region in SUPPRESSION_REGIONS:
         regions.append(Target(
@@ -769,8 +804,10 @@ def _report_basin_local_searches(reporter):
 
 def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
                   aoi_range, band_nm, sampling, glass, seed_thickness_high,
-                  seed_thickness_low):
+                  seed_thickness_low, initial_layers=None):
     """Staged Atlas design for one mirror; return its (robust-polished) result.
+
+    Fresh (``initial_layers is None``):
 
     1. basin hopping on the display alone (suppression weight 0);
     2. warm-started basin hopping through ``SUPPRESSION_WEIGHT_RAMP`` up to
@@ -778,15 +815,24 @@ def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
        the display-fitting basin instead of jumping straight to suppression;
     3. robust L-BFGS polish of the final multi-target merit under the ±1%
        thickness tolerance.
+
+    Warm start (``initial_layers`` = a previous mirror's final layers): only
+    the final-weight stage (``WARM_START_HOPS`` small hops), then the polish.
     """
-    layers = _seed_layers(
-        COATING_MATERIALS, thickness_high=seed_thickness_high,
-        thickness_low=seed_thickness_low, glass=glass)
-    stages = ([(0.0, BH_MAX_ITERATIONS, BH_STEPSIZE, "display only")]
-              + [(weight, RAMP_HOPS, RAMP_STEPSIZE, f"ramp {weight:g}")
-                 for weight in SUPPRESSION_WEIGHT_RAMP]
-              + [(SUPPRESSION_WEIGHT, RAMP_HOPS, RAMP_STEPSIZE,
-                  f"final {SUPPRESSION_WEIGHT:g}")])
+    if initial_layers is None:
+        layers = _seed_layers(
+            COATING_MATERIALS, thickness_high=seed_thickness_high,
+            thickness_low=seed_thickness_low, glass=glass)
+        stages = ([(0.0, BH_MAX_ITERATIONS, BH_STEPSIZE, "display only")]
+                  + [(weight, RAMP_HOPS, RAMP_STEPSIZE, f"ramp {weight:g}")
+                     for weight in SUPPRESSION_WEIGHT_RAMP]
+                  + [(SUPPRESSION_WEIGHT, RAMP_HOPS, RAMP_STEPSIZE,
+                      f"final {SUPPRESSION_WEIGHT:g}")])
+    else:
+        # Copy: the designer and _rebase_tolerances mutate layers in place, and
+        # the previous mirror's recipe must stay as it was saved.
+        layers = _rebase_tolerances(copy.deepcopy(list(initial_layers)))
+        stages = [(SUPPRESSION_WEIGHT, WARM_START_HOPS, RAMP_STEPSIZE, "warm start")]
     stage_log = []
     reporter = LbfgsProgressReporter(mirror_index)
     for suppression_weight, hops, stepsize, label in stages:
@@ -862,6 +908,7 @@ def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
     result.basin_merit = float(result_bh.merit)
     result.polish_merit = float(result_polished.merit)
     result.stages = stage_log
+    result.start = "fresh" if initial_layers is None else "warm"
     # Ensure the exported recipe records ±1% relative to its final thickness.
     _rebase_tolerances(result.layers)
 
@@ -1134,6 +1181,24 @@ def save_mirror_plot_html(result, angular, aoi_range, path: Path,
     figure.write_html(str(path), include_plotlyjs="cdn")
 
 
+def _display_spec_mask(wavelengths_nm) -> np.ndarray:
+    """Display samples the spec is judged on (see TOLERANCE_SPEC_WAVELENGTHS)."""
+    wavelengths_nm = np.asarray(wavelengths_nm, dtype=float)
+    if TOLERANCE_SPEC_WAVELENGTHS == "all":
+        return np.ones(wavelengths_nm.shape, dtype=bool)
+    if TOLERANCE_SPEC_WAVELENGTHS == "emission":
+        spec_wavelengths_nm, spec_radiance = projector_spectrum()
+        return np.interp(wavelengths_nm, spec_wavelengths_nm, spec_radiance) >= EMISSION_THRESHOLD
+    raise ValueError(f"TOLERANCE_SPEC_WAVELENGTHS must be 'emission' or 'all', "
+                     f"got {TOLERANCE_SPEC_WAVELENGTHS!r}")
+
+
+def _display_spectrum_weights(wavelengths_nm) -> np.ndarray:
+    """Projector radiance (peak-normalized) at the display samples."""
+    spec_wavelengths_nm, spec_radiance = projector_spectrum()
+    return np.interp(np.asarray(wavelengths_nm, dtype=float), spec_wavelengths_nm, spec_radiance)
+
+
 def _validation_metrics(result) -> dict:
     """Summarize polarization, angular error, and power conservation."""
     target = np.asarray(result.target_reflectance)[:, np.newaxis]
@@ -1153,6 +1218,8 @@ def _validation_metrics(result) -> dict:
     absorption_p = 1.0 - rp - tp
     rms_by_angle = np.sqrt(np.mean(np.square(s_error), axis=0))
     worst_angle_idx = int(np.argmax(rms_by_angle))
+    spec_mask = _display_spec_mask(result.wavelengths_nm)
+    spectrum_weights = _display_spectrum_weights(result.wavelengths_nm)
 
     per_angle = []
     for angle_idx, angle_deg in enumerate(angles):
@@ -1174,6 +1241,10 @@ def _validation_metrics(result) -> dict:
         "s_target_rmse": float(np.sqrt(np.mean(np.square(s_error)))),
         "s_target_mean_abs_error": float(np.mean(np.abs(s_error))),
         "s_target_max_abs_error": float(np.max(np.abs(s_error))),
+        "spec_wavelengths": TOLERANCE_SPEC_WAVELENGTHS,
+        "s_spec_max_abs_error": float(np.max(np.abs(s_error[spec_mask]))),
+        "s_projector_weighted_rmse": float(np.sqrt(
+            spectrum_weights @ np.mean(np.square(s_error), axis=1) / spectrum_weights.sum())),
         "worst_angle_deg": float(angles[worst_angle_idx]),
         "worst_angle_s_rmse": float(rms_by_angle[worst_angle_idx]),
         "p_mean_reflectance": float(np.mean(rp)),
@@ -1237,6 +1308,8 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
     angles = jnp.deg2rad(jnp.asarray(result.angles_deg))
     fixed_nk_data = _precompute_fixed_nk_data(stack)
     target = np.asarray(result.target_reflectance)[:, None]
+    spec_mask = _display_spec_mask(result.wavelengths_nm)
+    spectrum_weights = _display_spectrum_weights(result.wavelengths_nm)
 
     suppression_grids = [
         (jnp.asarray(np.linspace(*band_nm, SUPPRESSION_NUM_WAVELENGTHS)) * 1e-9,
@@ -1258,6 +1331,8 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
     evaluate_batch = jax.jit(jax.vmap(evaluate_one))
     sample_rmse = []
     sample_max_error = []
+    sample_spec_max_error = []
+    sample_weighted_rmse = []
     sample_p_max = []
     sample_suppression_worst = []
     for start in range(0, TOLERANCE_VALIDATION_SAMPLES,
@@ -1272,10 +1347,15 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
         s_error = reflectance[..., 0] - target[None, :, :]
         sample_rmse.append(np.sqrt(np.mean(np.square(s_error), axis=(1, 2))))
         sample_max_error.append(np.max(np.abs(s_error), axis=(1, 2)))
+        sample_spec_max_error.append(np.max(np.abs(s_error[:, spec_mask]), axis=(1, 2)))
+        sample_weighted_rmse.append(np.sqrt(
+            np.mean(np.square(s_error), axis=2) @ spectrum_weights / spectrum_weights.sum()))
         sample_p_max.append(np.max(reflectance[..., 1], axis=(1, 2)))
 
     sample_rmse = np.concatenate(sample_rmse)
     sample_max_error = np.concatenate(sample_max_error)
+    sample_spec_max_error = np.concatenate(sample_spec_max_error)
+    sample_weighted_rmse = np.concatenate(sample_weighted_rmse)
     sample_p_max = np.concatenate(sample_p_max)
     sample_suppression_worst = np.concatenate(sample_suppression_worst)
     percentiles = [50, 90, 95, 99, 100]
@@ -1294,13 +1374,23 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
         "index_sigma": (COATING_MATERIALS.index_tolerance
                         if COATING_MATERIALS.is_tunable else None),
         "max_rs_error_limit": TOLERANCE_MAX_RS_ERROR,
+        "spec_wavelengths": TOLERANCE_SPEC_WAVELENGTHS,
+        "spec_num_wavelengths": int(spec_mask.sum()),
         "yield_fraction": float(np.mean(
+            sample_spec_max_error <= TOLERANCE_MAX_RS_ERROR)),
+        "yield_fraction_all_wavelengths": float(np.mean(
             sample_max_error <= TOLERANCE_MAX_RS_ERROR)),
         "rs_rmse_percentiles": {
             str(p): float(np.percentile(sample_rmse, p)) for p in percentiles
         },
         "rs_max_abs_error_percentiles": {
             str(p): float(np.percentile(sample_max_error, p)) for p in percentiles
+        },
+        "rs_spec_max_abs_error_percentiles": {
+            str(p): float(np.percentile(sample_spec_max_error, p)) for p in percentiles
+        },
+        "rs_projector_weighted_rmse_percentiles": {
+            str(p): float(np.percentile(sample_weighted_rmse, p)) for p in percentiles
         },
         "rp_max_percentiles": {
             str(p): float(np.percentile(sample_p_max, p)) for p in percentiles
@@ -1346,6 +1436,7 @@ def _deposition_to_dict(film_layers) -> dict:
 def _result_to_dict(result) -> dict:
     return {
         "merit": float(result.merit),
+        "start": result.start,
         "selected_stage": result.selected_stage,
         "basin_merit": result.basin_merit,
         "polish_merit": result.polish_merit,
@@ -1441,8 +1532,8 @@ def main():
     print(f"display λ     : {DISPLAY_WAVELENGTHS} — "
           + (", ".join(f"{start:.0f}–{end:.0f} nm" for start, end in bands)
              if DISPLAY_WAVELENGTHS == "led_bands" else f"{band[0]:.0f}–{band[1]:.0f} nm")
-          + f" ({num_display_wavelengths} samples, projector-weighted); Rp ≤ 0 "
-            f"(weight {DISPLAY_RP_WEIGHT:g})")
+          + f" ({num_display_wavelengths} samples, projector-weighted); "
+            "Rp not optimized")
     print("suppression   : " + ", ".join(
         f"{region['angles_deg'][0]:.0f}–{region['angles_deg'][1]:.0f}°"
         for region in SUPPRESSION_REGIONS)
@@ -1456,11 +1547,18 @@ def main():
           f"{' (robust)' if ROBUST_BASIN_HOPPING else ' (nominal)'} step {BH_STEPSIZE:g}, "
           f"{len(SUPPRESSION_WEIGHT_RAMP) + 1}×{RAMP_HOPS} ramp hops step {RAMP_STEPSIZE:g}, "
           f"T={BH_TEMPERATURE:g}, robust lbfgs polish {POLISH_MAX_ITERATIONS} "
-          f"({ROBUST_OPTIMIZATION_SAMPLES} samples)\n")
+          f"({ROBUST_OPTIMIZATION_SAMPLES} samples)")
+    print("warm start    : "
+          + (f"from previous mirror, {WARM_START_HOPS} final-weight hops"
+             + (" (+ fresh run, keep better)" if WARM_START_COMPARE_FRESH else "")
+             if WARM_START_FROM_PREVIOUS else "off (every mirror fresh)"))
+    print(f"display spec  : max |Rs−target| ≤ {100 * TOLERANCE_MAX_RS_ERROR:.1f}pp on "
+          f"{TOLERANCE_SPEC_WAVELENGTHS} wavelengths (band margin {BAND_MARGIN_NM:g} nm)\n")
 
     out_dir = Path(example_output_dir(__file__, root=OUTPUT_ROOT))
 
     mirror_records = []
+    previous_layers, previous_index = None, None
     run_start = time.perf_counter()
     for design_position, mirror_index in enumerate(indices):
         _, wavelengths_nm, reflectance = mirrors[mirror_index]
@@ -1469,13 +1567,27 @@ def main():
         print("    target R(λ): " + "  ".join(
             f"{int(wl)}nm={r:.3f}"
             for wl, r in _sample_curve_for_print(wavelengths_nm, reflectance)))
+        warm_layers = previous_layers if WARM_START_FROM_PREVIOUS else None
+        if warm_layers is not None:
+            print(f"    warm start from mirror {previous_index}'s design", flush=True)
         result = design_mirror(
             mirror_index, wavelengths_nm, reflectance, (aoi_min, aoi_max),
-            band, sampling, glass, seed_thickness_high, seed_thickness_low)
+            band, sampling, glass, seed_thickness_high, seed_thickness_low,
+            initial_layers=warm_layers)
+        if warm_layers is not None and WARM_START_COMPARE_FRESH:
+            fresh_result = design_mirror(
+                mirror_index, wavelengths_nm, reflectance, (aoi_min, aoi_max),
+                band, sampling, glass, seed_thickness_high, seed_thickness_low)
+            # Both merits are robust-polish merits, so they are comparable.
+            print(f"    warm {result.merit:.4e} vs fresh {fresh_result.merit:.4e} → keep "
+                  f"{'fresh' if fresh_result.merit < result.merit else 'warm'}", flush=True)
+            if fresh_result.merit < result.merit:
+                result = fresh_result
+        previous_layers, previous_index = result.layers, mirror_index
         result.angular = angular_report(result, (aoi_min, aoi_max), bands)
-        display_only, final_stage = result.stages[0], result.stages[-1]
-        print(f"    best score: {result.merit:.4e} ({result.selected_stage}; "
-              f"display-only basin best {display_only['merit']:.4e}, "
+        first_stage, final_stage = result.stages[0], result.stages[-1]
+        print(f"    best score: {result.merit:.4e} ({result.start} start, {result.selected_stage}; "
+              f"'{first_stage['stage']}' basin best {first_stage['merit']:.4e}, "
               f"final-weight basin best {final_stage['merit']:.4e}, "
               f"robust polish {result.polish_merit:.4e})", flush=True)
         validation = _validation_metrics(result)
@@ -1488,9 +1600,16 @@ def main():
         print(f"    tolerance validation: {TOLERANCE_VALIDATION_SAMPLES} samples")
         result.tolerance_validation = validate_manufacturing_tolerance(
             result, seed=TOLERANCE_RANDOM_SEED + mirror_index, band_nm=band)
+        print(f"    nominal display error: max {100 * validation['s_spec_max_abs_error']:.2f}pp "
+              f"({TOLERANCE_SPEC_WAVELENGTHS} wavelengths; "
+              f"{100 * validation['s_target_max_abs_error']:.2f}pp incl. margins), "
+              f"projector-weighted RMS {100 * validation['s_projector_weighted_rmse']:.2f}pp")
         print(f"    → tolerance yield="
               f"{result.tolerance_validation['yield_fraction']:.1%} "
-              f"at max |Rs-target| ≤ {TOLERANCE_MAX_RS_ERROR:.3f}; suppression worst R "
+              f"at max |Rs-target| ≤ {TOLERANCE_MAX_RS_ERROR:.3f} on "
+              f"{TOLERANCE_SPEC_WAVELENGTHS} wavelengths "
+              f"({result.tolerance_validation['yield_fraction_all_wavelengths']:.1%} "
+              f"on all); suppression worst R "
               f"median / 95th percentile: "
               + ", ".join(f"{name} {100 * values['50']:.2f}% / {100 * values['95']:.2f}%"
                           for name, values in result.tolerance_validation[
@@ -1548,7 +1667,7 @@ def main():
             "num_angles": NUM_ANGLES,
             "fit_weights": "0.2 + 0.8·radiance/peak (projector-spectrum weighted)",
             "angular_suppression": {
-                "display_rp": {"goal": "at_most 0", "weight": DISPLAY_RP_WEIGHT},
+                "display_rp": {"optimized": False},
                 "regions": [dict(name=region["name"], angles_deg=list(region["angles_deg"]),
                                  num_angles=region["num_angles"], polarization="both",
                                  wavelengths_nm=list(band),
@@ -1609,6 +1728,14 @@ def main():
             },
             "polish": {"method": "lbfgs", "max_iterations": POLISH_MAX_ITERATIONS,
                        "robust_samples": ROBUST_OPTIMIZATION_SAMPLES},
+            "warm_start": {"from_previous": WARM_START_FROM_PREVIOUS,
+                           "hops": WARM_START_HOPS,
+                           "compare_fresh": WARM_START_COMPARE_FRESH,
+                           "order": indices},
+            "display_spec": {"max_rs_error": TOLERANCE_MAX_RS_ERROR,
+                             "wavelengths": TOLERANCE_SPEC_WAVELENGTHS,
+                             "emission_threshold": EMISSION_THRESHOLD,
+                             "band_margin_nm": BAND_MARGIN_NM},
         },
         "mirrors": mirror_records,
     }

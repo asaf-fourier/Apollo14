@@ -26,6 +26,10 @@ Phases (``"rgb"`` runs both; ``"flat"`` runs phase 1 only):
 2. **Target + shape** — hold brightness while polishing spectrum-preservation
    (``response(cell, fov, λ) ∝ W(λ)``), which is D65 white for this panel.
 
+Optional **ghost penalty** (``GHOST_WEIGHT`` > 0, :mod:`helios.ghost_merit`),
+added in every phase: penalizes high mirror reflectance, since sun ghosts
+scale ~R² with it — a brightness-vs-ghost trade, off by default.
+
 The one geometry knob that differs from the Talos drivers is the field of
 view: Perseus is scanned over ``±5° × ±6°`` (10° about world-x, 12° about the
 in-plane perpendicular) — the FOV established for this combiner.
@@ -70,6 +74,7 @@ from apollo14.units import deg, mm, nm
 from helios.adam import AdamConfig, adam_init, adam_step
 from helios.combiner_params import CombinerParams, ParamBounds, fwhm_to_sigma
 from helios.eyebox import trace_branch_over_fov
+from helios.ghost_merit import GhostPenaltyConfig, ghost_penalty, mirror_luminous_reflectance
 from helios.io import (
     ScanConfig,
     save_optimization_report,
@@ -228,6 +233,15 @@ merit_cfg_phase2 = PupilMeritConfig(
     asymmetric_target=False,
 )
 
+# Ghost penalty (helios.ghost_merit): sun ghosts scale ~R² with each mirror's
+# reflectance, and only this optimizer sets the reflectances — the coating
+# designer takes them as fixed targets. 0 disables it (efficiency/uniformity
+# only). It is a brightness-vs-ghost trade: the phase-1 target loss is ~1e-2
+# and the penalty ~1–3 for 5–9% mirrors, so sweep e.g. 1e-4, 1e-3, 1e-2 and
+# watch mean_brightness_rel drop as the ghosts do. Applied in every phase.
+GHOST_WEIGHT = 0.0
+GHOST_CONFIG = GhostPenaltyConfig(reference_reflectance=0.05, exponent=2.0)
+
 if CURVE_MODE == "flat":
     # Flat (ConstantCurve): only the per-mirror amplitude is a design variable.
     bounds = ParamBounds(amplitude_min=0.0, amplitude_max=0.20)
@@ -381,19 +395,46 @@ def _compute_spectral_response(params: CombinerParams) -> jnp.ndarray:
         params, PROJECTOR, FOV_GRID.flat_directions, TRACE_WAVELENGTHS)
 
 
+def _mirror_reflectance(params: CombinerParams, wavelengths=None,
+                        spectral_weights=None) -> jnp.ndarray:
+    """``(M,)`` photopic-weighted mean reflectance of each mirror."""
+    return mirror_luminous_reflectance(
+        params.curves,
+        TRACE_WAVELENGTHS if wavelengths is None else wavelengths,
+        LUMINANCE_TRACE_WEIGHTS if spectral_weights is None else spectral_weights)
+
+
+def _ghost_term(params: CombinerParams) -> jnp.ndarray:
+    return ghost_penalty(_mirror_reflectance(params), GHOST_CONFIG)
+
+
 def loss_fn_phase1(params: CombinerParams) -> jnp.ndarray:
     response = _compute_spectral_response(params)
-    return pupil_merit(response, INPUT_FLUX, merit_cfg_phase1, cell_mask=CELL_MASK)
+    loss = pupil_merit(response, INPUT_FLUX, merit_cfg_phase1, cell_mask=CELL_MASK)
+    return loss + GHOST_WEIGHT * _ghost_term(params) if GHOST_WEIGHT else loss
 
 
 def loss_fn_phase2(params: CombinerParams) -> jnp.ndarray:
     response = _compute_spectral_response(params)
-    return pupil_merit(response, INPUT_FLUX, merit_cfg_phase2, cell_mask=CELL_MASK)
+    loss = pupil_merit(response, INPUT_FLUX, merit_cfg_phase2, cell_mask=CELL_MASK)
+    return loss + GHOST_WEIGHT * _ghost_term(params) if GHOST_WEIGHT else loss
+
+
+def _with_ghost(breakdown: dict, params: CombinerParams, wavelengths=None,
+                spectral_weights=None) -> dict:
+    """Add the ghost term (and its share of the total) to a merit breakdown."""
+    mirror_reflectance = _mirror_reflectance(params, wavelengths, spectral_weights)
+    ghost = ghost_penalty(mirror_reflectance, GHOST_CONFIG)
+    return {**breakdown,
+            "total": breakdown["total"] + GHOST_WEIGHT * ghost,
+            "ghost": ghost,
+            "max_mirror_reflectance": jnp.max(mirror_reflectance)}
 
 
 def breakdown_fn(params: CombinerParams, merit_cfg: PupilMeritConfig) -> dict:
     response = _compute_spectral_response(params)
-    return merit_breakdown(response, INPUT_FLUX, merit_cfg, cell_mask=CELL_MASK)
+    return _with_ghost(
+        merit_breakdown(response, INPUT_FLUX, merit_cfg, cell_mask=CELL_MASK), params)
 
 
 value_and_grad_phase1 = jax.jit(jax.value_and_grad(loss_fn_phase1))
@@ -526,7 +567,9 @@ def _print_final_curves(params: CombinerParams) -> None:
 def _print_breakdown(label, bd):
     print(f"\n{label}: {float(bd['total']):.5f}")
     print(f"  target={float(bd['target']):.5f}  "
-          f"shape={float(bd['shape']):.5f}")
+          f"shape={float(bd['shape']):.5f}  "
+          f"ghost={float(bd['ghost']):.4f} (weight {GHOST_WEIGHT:g}, "
+          f"max mirror R={float(bd['max_mirror_reflectance']):.4f})")
     print(f"  brightness mean_rel={float(bd['mean_brightness_rel']):.5f}  "
           f"std_rel={float(bd['brightness_std_rel']):.5f}  "
           f"min_rel={float(bd['min_brightness_rel']):.5f}  "
@@ -740,9 +783,10 @@ def main():
         weight_shape=final_merit_cfg.weight_shape,
         asymmetric_target=final_merit_cfg.asymmetric_target,
     )
-    validation_breakdown = merit_breakdown(
-        response, VALIDATION_INPUT_FLUX, validation_merit_cfg,
-        cell_mask=CELL_MASK)
+    validation_breakdown = _with_ghost(
+        merit_breakdown(response, VALIDATION_INPUT_FLUX, validation_merit_cfg,
+                        cell_mask=CELL_MASK),
+        params, VALIDATION_WAVELENGTHS, VALIDATION_LUMINANCE_WEIGHTS)
     _print_breakdown("Dense validation merit", validation_breakdown)
 
     luminance_per_angle = jnp.sum(
@@ -795,6 +839,12 @@ def main():
                               TARGET_WAVELENGTH_MAX_NM],
         "efficiency_normalization": "photometric input within target band",
         "num_mirrors": NUM_MIRRORS,
+        "ghost_penalty": {
+            "weight": GHOST_WEIGHT,
+            "reference_reflectance": GHOST_CONFIG.reference_reflectance,
+            "exponent": GHOST_CONFIG.exponent,
+            "spectral_weights": "photopic luminance (trace wavelengths)",
+        },
         "optimize_spacings": OPTIMIZE_SPACINGS,
         "curve_mode": CURVE_MODE,
         "geometry": (f"perseus (tilted {NUM_MIRRORS}-mirror, "
