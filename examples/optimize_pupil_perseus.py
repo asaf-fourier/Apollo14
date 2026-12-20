@@ -239,7 +239,7 @@ merit_cfg_phase2 = PupilMeritConfig(
 # only). It is a brightness-vs-ghost trade: the phase-1 target loss is ~1e-2
 # and the penalty ~1–3 for 5–9% mirrors, so sweep e.g. 1e-4, 1e-3, 1e-2 and
 # watch mean_brightness_rel drop as the ghosts do. Applied in every phase.
-GHOST_WEIGHT = 0.0
+GHOST_WEIGHT = 1e-3
 GHOST_CONFIG = GhostPenaltyConfig(reference_reflectance=0.05, exponent=2.0)
 
 if CURVE_MODE == "flat":

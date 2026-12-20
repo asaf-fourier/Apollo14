@@ -252,6 +252,12 @@ OPTOWIDE = CoatingMaterials(
     low_index_material_path="optowide.SiO2",
 )
 
+OPTOWIDE_AL2O3 = CoatingMaterials(
+    name="optowide",
+    high_index_material_path="optowide.Nb2O5",
+    low_index_material_path="optowide.Al2O3",
+)
+
 # Tunable PLD films (LAM recipes): each film's index is a design variable.
 # - TiO2's index is its value at 550 nm. Measured recipes: 1.761, 2.395, 2.527,
 #   2.580. Above 2.527 the interpolation picks up the absorbing 2.580 recipe
@@ -271,7 +277,7 @@ PLD = CoatingMaterials(
 
 # COATING_MATERIALS = PLD         # ← switch to PLD for the tunable stack
 # COATING_MATERIALS = OPTOWIDE    # Nb2O5/SiO2: SiO2 TIR caps 60–75° at ~17–23%
-COATING_MATERIALS = BALZERS_AL2O3   # no SiO2 TIR in the 60–75° band
+COATING_MATERIALS = OPTOWIDE_AL2O3   # no SiO2 TIR in the 60–75° band
 
 # The targets are weak (~2%) partial mirrors, so the seed must start in a
 # low-reflectance basin. A QWOT H/L stack is a high reflector (seed Rs up to
@@ -367,6 +373,9 @@ SUPPRESSION_REGIONS = [
     dict(name="suppress 10-36°", angles_deg=(10.0, 36.0), num_angles=14),
     dict(name="suppress 60-75°", angles_deg=(60.0, 75.0), num_angles=16),
 ]
+# A region may set "polarization": "s" | "p" | "both" (default "both" =
+# unpolarized, right for sunlight ghosts). It only changes what is optimized;
+# the angular report and tolerance Monte Carlo always score unpolarized R.
 # Regions that are measured in the angular report (and its ghost product) but
 # NOT optimized. Move an entry here from SUPPRESSION_REGIONS to leave it free.
 MONITORED_REGIONS = []
@@ -626,7 +635,7 @@ def build_mirror_target(target_wavelengths_nm, target_reflectance, aoi_range,
         regions.append(Target(
             wavelengths=band_nm, num_wavelengths=SUPPRESSION_NUM_WAVELENGTHS,
             angles=region["angles_deg"], num_angles=region["num_angles"],
-            polarization="both", reflectance=0.0, goal="at_most",
+            polarization=region.get("polarization", "both"), reflectance=0.0, goal="at_most",
             aggregate=SUPPRESSION_AGGREGATE, weight=suppression_weight,
             name=region["name"]))
     return MultiTarget(regions=regions)
@@ -1669,7 +1678,8 @@ def main():
             "angular_suppression": {
                 "display_rp": {"optimized": False},
                 "regions": [dict(name=region["name"], angles_deg=list(region["angles_deg"]),
-                                 num_angles=region["num_angles"], polarization="both",
+                                 num_angles=region["num_angles"],
+                                 polarization=region.get("polarization", "both"),
                                  wavelengths_nm=list(band),
                                  num_wavelengths=SUPPRESSION_NUM_WAVELENGTHS,
                                  goal="at_most 0", aggregate=SUPPRESSION_AGGREGATE)
