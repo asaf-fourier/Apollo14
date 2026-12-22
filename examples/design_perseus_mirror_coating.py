@@ -106,6 +106,8 @@ from apollo14.perseus import (
 from apollo14.projector import FovGrid, PlayNitrideLed
 from apollo14.units import mm, nm
 from helios.ghost_merit import sun_ghost_visibility_np
+from helios.merit import _D65_TABLE_NM, _D65_TABLE_SPD
+from helios.photometry import cie1931_xyz_np
 
 # ── Which optimizer output, which mirrors ───────────────────────────────────
 # REPORT_DIR = None → auto-pick the newest optimize_pupil_perseus run.
@@ -122,7 +124,7 @@ NUM_ANGLES = 5                      # AOI samples across the swept range
 
 # Alternating high/low-index films (DBR-style contrast) in GLASS.
 # NUM_SEED_FILMS = 11                 # 11 films hold the display fit AND the suppression
-NUM_SEED_FILMS = 15
+NUM_SEED_FILMS = 19
 THICKNESS_BOUNDS_NM = (15.0, 200.0)
 
 
@@ -456,21 +458,32 @@ SUPPRESSION_AGGREGATE = "soft_max"  # a ghost is as visible as its worst angle
 # helios.ghost_merit.sun_ghost_visibility_np): 99% of the visible ghost lies in
 # 448–665 nm and 420 nm is ~270× less visible than 550 nm, yet the worst
 # reflections kept landing at 420–446 nm (2026-12-17/20 runs).
-#   SUPPRESSION_BAND_NM — wavelengths suppressed (440–660 nm holds 99.1% of the
-#       visible ghost; the old band was the target's full 420–680 nm);
+#   SUPPRESSION_BAND_NM — wavelengths suppressed. Keep the full 420–680 nm:
+#       with a narrower 440–660 nm band (2026-12-22 09:13 run) the optimizer
+#       parked reflection on the unconstrained edges — up to 80% at 420–435 nm
+#       (10–36°) and 40% at 660–680 nm (60–75°);
 #   SUPPRESSION_SPECTRAL_WEIGHTING — "sun_eye": the merit sees visibility·R,
 #       the *perceived* reflection, so it works hardest where the ghost is
 #       visible; "flat": every wavelength counts equally (the old behavior).
-SUPPRESSION_BAND_NM = (440.0, 660.0)
+SUPPRESSION_BAND_NM = (420.0, 680.0)
 SUPPRESSION_SPECTRAL_WEIGHTING = "sun_eye"   # "sun_eye" | "flat"
 # Floor on the sun_eye visibility the optimizer sees: v_eff = floor +
-# (1 − floor)·v. Pure luminance weighting (floor 0) gives the band edges weight
-# ~1e-26 under the soft max, and a smoke run promptly put an 87% reflection at
-# 440 nm / 10–36° — dim in luminance but a saturated violet sun ghost (color
-# is not in V(λ)). With 0.1 nothing in the band counts less than 10% of the
-# peak, so an edge reflection of R costs like 0.1·R at 550 nm. Perceived
-# metrics in the reports always use the true visibility (no floor).
-SUPPRESSION_VISIBILITY_FLOOR = 0.1
+# (1 − floor)·v, so no wavelength counts less than `floor` of the peak and an
+# edge reflection of R costs like floor·R at 550 nm. Pure luminance weighting
+# (floor 0) gives the edges weight ~1e-26 under the soft max. At 0.1 the
+# 09:13 run still made the cheap blue end reflect (9–17% at 440–480 nm) where
+# both ghost reflections overlap: a 28–48% dimmer but saturated violet ghost
+# (xy ≈ 0.19, 0.09 vs sunlight 0.314, 0.335) — color is not in V(λ), and
+# saturated blue looks brighter than its luminance (Helmholtz–Kohlrausch).
+# 0.25 keeps the edges at a quarter of peak cost. Perceived metrics in the
+# reports always use the true visibility (no floor); the report's ghost color
+# (perceived_ghost xy / Δxy) shows whether the ghost stays neutral.
+SUPPRESSION_VISIBILITY_FLOOR = 0.25
+# Report flag: a ghost whose chromaticity is more than this (CIE xy distance)
+# from sunlight's is marked "colored". For scale (2026-12-22 runs): flat
+# weighting gave Δxy 0.03–0.065 (near-white, slightly green); sun_eye with a
+# 440–660 nm band and floor 0.1 gave 0.26–0.28 (saturated violet).
+GHOST_COLOR_WARN_DELTA_XY = 0.1
 # An unsuppressed region's loss (~R² ≈ 0.25) dwarfs the display loss (~5e-5),
 # so the weight is small; 1e-2 was chosen from the 2026-11-10 log sweep (best
 # 10–36° suppression and lowest ghost product, display Rs still ≈ target).
@@ -1250,11 +1263,26 @@ def angular_report(result, aoi_range, bands) -> dict:
     # worst angle of every region at the worst wavelength.
     ghost_mean_per_wavelength = np.prod(angle_mean_by_region, axis=0)
     ghost_worst_per_wavelength = np.prod(angle_worst_by_region, axis=0)
+    # Ghost color: the ghost spectrum (sunlight × both reflections) through the
+    # CIE 1931 observer, compared with sunlight itself. Luminance weighting
+    # ignores color, so a dim but saturated (e.g. violet) ghost only shows here.
+    daylight = np.interp(ANGULAR_WAVELENGTHS_NM, np.asarray(_D65_TABLE_NM, dtype=float),
+                         np.asarray(_D65_TABLE_SPD, dtype=float))
+    ghost_xyz = np.asarray(cie1931_xyz_np((daylight * ghost_mean_per_wavelength)[None, :],
+                                          ANGULAR_WAVELENGTHS_NM))[0]
+    sunlight_xyz = np.asarray(cie1931_xyz_np(daylight[None, :], ANGULAR_WAVELENGTHS_NM))[0]
+    ghost_xy = ghost_xyz[:2] / ghost_xyz.sum()
+    sunlight_xy = sunlight_xyz[:2] / sunlight_xyz.sum()
+    ghost_color_shift = float(np.hypot(*(ghost_xy - sunlight_xy)))
     perceived_ghost = dict(
         mean=float(visibility @ ghost_mean_per_wavelength / visibility.sum()),
         worst=float((visibility * ghost_worst_per_wavelength).max()),
         worst_at_nm=float(ANGULAR_WAVELENGTHS_NM[
-            (visibility * ghost_worst_per_wavelength).argmax()]))
+            (visibility * ghost_worst_per_wavelength).argmax()]),
+        xy=[float(ghost_xy[0]), float(ghost_xy[1])],
+        sunlight_xy=[float(sunlight_xy[0]), float(sunlight_xy[1])],
+        delta_xy=ghost_color_shift,
+        colored=ghost_color_shift > GHOST_COLOR_WARN_DELTA_XY)
     low_edge = min(region["angles_deg"][0] for region in SUPPRESSION_REGIONS)
     below = low_edge > ANGULAR_ANGLES_DEG
     metrics = dict(
@@ -1302,7 +1330,11 @@ def _print_angular_summary(metrics) -> None:
               f" ghost product worst {metrics['ghost_product']['worst']:.4f}")
     ghost = metrics["perceived_ghost"]
     print(f"             perceived sun ghost (sun × eye): mean {100 * ghost['mean']:.3f}%, "
-          f"worst {100 * ghost['worst']:.3f}% @ {ghost['worst_at_nm']:.0f} nm")
+          f"worst {100 * ghost['worst']:.3f}% @ {ghost['worst_at_nm']:.0f} nm; "
+          f"color xy ({ghost['xy'][0]:.3f}, {ghost['xy'][1]:.3f}) vs sunlight "
+          f"({ghost['sunlight_xy'][0]:.3f}, {ghost['sunlight_xy'][1]:.3f}), "
+          f"Δxy {ghost['delta_xy']:.3f}"
+          + ("  ⚠ COLORED GHOST" if ghost["colored"] else ""))
 
 
 # ── Serialize one Atlas result ───────────────────────────────────────────────
@@ -2078,7 +2110,7 @@ def main():
           f"{'display Rs':>13}  {'Rp max':>6}  "
           + "  ".join(f"{name + ' worst':>21}" for name in region_names)
           + "  ".join(f"  {name + ' perceived':>25}" for name in region_names)
-          + f"  {'seen ghost':>10}  {'yield':>6}")
+          + f"  {'seen ghost':>10}  {'ghost Δxy':>9}  {'yield':>6}")
     for record in mirror_records:
         target_values = record["target_reflectance"]["values"]
         metrics = record["result"]["angular"]["metrics"]
@@ -2093,6 +2125,8 @@ def main():
               + "  ".join(f"  {100 * metrics['regions'][name]['perceived_worst']:24.2f}%"
                           for name in region_names)
               + f"  {100 * metrics['perceived_ghost']['mean']:9.3f}%"
+              + f"  {metrics['perceived_ghost']['delta_xy']:8.3f}"
+              + ("⚠" if metrics["perceived_ghost"]["colored"] else " ")
               + f"  {record['result']['tolerance_validation']['yield_fraction']:6.1%}")
     print(f"\nSaved consolidated design: {design_path}")
     if SAVE_PER_MIRROR_PLOTS:
