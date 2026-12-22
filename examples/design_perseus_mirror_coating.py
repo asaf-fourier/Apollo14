@@ -338,6 +338,34 @@ RAMP_STEPSIZE = 0.05                # suppression ramp + final-weight stages
 # exp(-Δ/T) ≈ 1 and every hop was accepted (a random walk, 2026-11-16).
 BH_TEMPERATURE = 1e-5
 POLISH_MAX_ITERATIONS = 100
+# Basin hopping is seeded (Atlas default 42), so identical settings give an
+# identical design; change BH_SEED to walk a different hop sequence.
+BH_SEED = 17
+
+# ── Multi-start search (fresh-start mirrors only) ───────────────────────────
+# One seeded run samples a single path through the design space; 23 films
+# losing to 19 (2026-12-17 sweep) shows the search, not physics, can limit the
+# result. With MULTI_START_COUNT > 1 a fresh mirror is designed by "screen,
+# then refine":
+#   screen — MULTI_START_COUNT short searches (SCREEN_DISPLAY_HOPS display-only
+#            hops, SCREEN_RAMP_HOPS per suppression stage, no polish), each
+#            with its own hop seed (BH_SEED + start). Start 0 uses the standard
+#            seed stack; the others draw random film thicknesses (high-index in
+#            RANDOM_SEED_HIGH_NM, low-index in RANDOM_SEED_LOW_NM);
+#   refine — the MULTI_START_REFINE best screened designs (by final-weight
+#            merit) get REFINE_HOPS more final-weight hops and the robust
+#            polish; the lowest robust merit is kept.
+# The spread of the screened merits tells whether more search is worth it.
+# Warm-started mirrors (WARM_START_FROM_PREVIOUS) are not multi-started.
+MULTI_START_COUNT = 5                # 1 = off (single standard start)
+MULTI_START_REFINE = 3
+SCREEN_DISPLAY_HOPS = 15
+SCREEN_RAMP_HOPS = 2
+REFINE_HOPS = 16
+# High-index films stay thin-ish so random starts begin in a weak-mirror basin
+# (a thick Nb2O5 stack starts near a high reflector, see SEED_THICKNESS_HIGH_NM).
+RANDOM_SEED_HIGH_NM = (15.0, 80.0)
+RANDOM_SEED_LOW_NM = (15.0, 200.0)
 
 # ── Warm start between mirrors ──────────────────────────────────────────────
 # The per-mirror targets are close (flat 5.4–9.1%, rising down the stack) and
@@ -600,12 +628,18 @@ def _atlas_thickness_sigma_nm(thickness_nm: float) -> float:
 
 
 def _seed_layers(materials: CoatingMaterials, thickness_high, thickness_low,
-                 glass=GLASS) -> list:
-    """Alternating high/low seed films of ``materials`` embedded in ``glass``."""
+                 glass=GLASS, film_thicknesses=None) -> list:
+    """Alternating high/low seed films of ``materials`` embedded in ``glass``.
+
+    ``film_thicknesses`` (one per film) overrides the uniform high/low seed.
+    """
     layers = [Layer(material=glass)]
     for film_index in range(NUM_SEED_FILMS):
         is_high = film_index % 2 == 0
-        thickness = thickness_high if is_high else thickness_low
+        if film_thicknesses is not None:
+            thickness = float(film_thicknesses[film_index])
+        else:
+            thickness = thickness_high if is_high else thickness_low
         layers.append(Layer(
             material=(materials.high_index_material if is_high
                       else materials.low_index_material),
@@ -813,7 +847,9 @@ def _report_basin_local_searches(reporter):
 
 def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
                   aoi_range, band_nm, sampling, glass, seed_thickness_high,
-                  seed_thickness_low, initial_layers=None):
+                  seed_thickness_low, initial_layers=None, *, seed=None,
+                  film_thicknesses=None, display_hops=None, ramp_hops=None,
+                  warm_hops=None, warm_label="warm start", polish=True):
     """Staged Atlas design for one mirror; return its (robust-polished) result.
 
     Fresh (``initial_layers is None``):
@@ -827,21 +863,32 @@ def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
 
     Warm start (``initial_layers`` = a previous mirror's final layers): only
     the final-weight stage (``WARM_START_HOPS`` small hops), then the polish.
+
+    Keyword overrides (used by :func:`multi_start_design_mirror`): ``seed``
+    (default ``BH_SEED``), ``film_thicknesses`` (random seed stack),
+    ``display_hops`` / ``ramp_hops`` / ``warm_hops`` (stage budgets) and
+    ``polish=False`` — return the final basin result without the robust
+    polish (a screening run; its ``merit`` is the nominal final-weight merit).
     """
+    seed = BH_SEED if seed is None else seed
+    display_hops = BH_MAX_ITERATIONS if display_hops is None else display_hops
+    ramp_hops = RAMP_HOPS if ramp_hops is None else ramp_hops
+    warm_hops = WARM_START_HOPS if warm_hops is None else warm_hops
     if initial_layers is None:
         layers = _seed_layers(
             COATING_MATERIALS, thickness_high=seed_thickness_high,
-            thickness_low=seed_thickness_low, glass=glass)
-        stages = ([(0.0, BH_MAX_ITERATIONS, BH_STEPSIZE, "display only")]
-                  + [(weight, RAMP_HOPS, RAMP_STEPSIZE, f"ramp {weight:g}")
+            thickness_low=seed_thickness_low, glass=glass,
+            film_thicknesses=film_thicknesses)
+        stages = ([(0.0, display_hops, BH_STEPSIZE, "display only")]
+                  + [(weight, ramp_hops, RAMP_STEPSIZE, f"ramp {weight:g}")
                      for weight in SUPPRESSION_WEIGHT_RAMP]
-                  + [(SUPPRESSION_WEIGHT, RAMP_HOPS, RAMP_STEPSIZE,
+                  + [(SUPPRESSION_WEIGHT, ramp_hops, RAMP_STEPSIZE,
                       f"final {SUPPRESSION_WEIGHT:g}")])
     else:
         # Copy: the designer and _rebase_tolerances mutate layers in place, and
         # the previous mirror's recipe must stay as it was saved.
         layers = _rebase_tolerances(copy.deepcopy(list(initial_layers)))
-        stages = [(SUPPRESSION_WEIGHT, WARM_START_HOPS, RAMP_STEPSIZE, "warm start")]
+        stages = [(SUPPRESSION_WEIGHT, warm_hops, RAMP_STEPSIZE, warm_label)]
     stage_log = []
     reporter = LbfgsProgressReporter(mirror_index)
     for suppression_weight, hops, stepsize, label in stages:
@@ -874,7 +921,7 @@ def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
                 robust=ROBUST_BASIN_HOPPING, num_samples=ROBUST_OPTIMIZATION_SAMPLES,
                 stepsize=stepsize, temperature=BH_TEMPERATURE,
                 local_maxiter=BH_LOCAL_MAXITER, local_tol=BH_LOCAL_TOL,
-                callback=hop_progress)
+                seed=seed, callback=hop_progress)
         regions = {region.name: region for region in result_bh.regions}
         stage_log.append(dict(
             stage=label, suppression_weight=suppression_weight, hops=hops,
@@ -888,6 +935,11 @@ def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
                               + ("pp" if region.goal == "match" else "%")
                               for name, region in regions.items()), flush=True)
         layers = _rebase_tolerances(result_bh.layers)
+
+    if not polish:
+        result_bh.stages = stage_log
+        result_bh.seed = seed
+        return result_bh
 
     final_target = designer.target
     polished_designer = OpticalDesigner(layers=layers, target=final_target)
@@ -918,6 +970,8 @@ def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
     result.polish_merit = float(result_polished.merit)
     result.stages = stage_log
     result.start = "fresh" if initial_layers is None else "warm"
+    result.seed = seed
+    result.multi_start = None
     # Ensure the exported recipe records ±1% relative to its final thickness.
     _rebase_tolerances(result.layers)
 
@@ -935,6 +989,79 @@ def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
     result.s_transmittance = transmittance[..., 0]
     result.p_transmittance = transmittance[..., 1]
     return result
+
+
+def _random_film_thicknesses(random_generator) -> list[float]:
+    """Random seed thicknesses: high-index films thin-ish, low-index films free."""
+    return [float(random_generator.uniform(*(RANDOM_SEED_HIGH_NM if film_index % 2 == 0
+                                             else RANDOM_SEED_LOW_NM)))
+            for film_index in range(NUM_SEED_FILMS)]
+
+
+def multi_start_design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
+                              aoi_range, band_nm, sampling, glass, seed_thickness_high,
+                              seed_thickness_low):
+    """Screen ``MULTI_START_COUNT`` starts, refine the best, return the winner.
+
+    Every start is a short fresh search (see ``MULTI_START_COUNT``); the
+    ``MULTI_START_REFINE`` lowest final-weight merits continue with
+    ``REFINE_HOPS`` final-weight hops and the robust polish, and the lowest
+    robust merit wins. Screening merits are nominal and refined merits are
+    robust, so only like is compared with like. The returned result carries a
+    ``multi_start`` log of every start.
+    """
+    common = (mirror_index, target_wavelengths_nm, target_reflectance, aoi_range,
+              band_nm, sampling, glass, seed_thickness_high, seed_thickness_low)
+    random_generator = np.random.default_rng(BH_SEED + 1000 * mirror_index)
+    screened = []
+    for start_index in range(MULTI_START_COUNT):
+        film_thicknesses = (None if start_index == 0
+                            else _random_film_thicknesses(random_generator))
+        start_time = time.perf_counter()
+        screen = design_mirror(
+            *common, seed=BH_SEED + start_index, film_thicknesses=film_thicknesses,
+            display_hops=SCREEN_DISPLAY_HOPS, ramp_hops=SCREEN_RAMP_HOPS, polish=False)
+        screened.append(dict(
+            start=start_index, seed=BH_SEED + start_index,
+            seed_stack="standard" if film_thicknesses is None else "random",
+            seed_thicknesses_nm=film_thicknesses,
+            screen_merit=float(screen.merit),
+            screen_worst_violation=screen.stages[-1]["worst_violation"],
+            screen_time_s=round(time.perf_counter() - start_time, 1),
+            layers=screen.layers))
+        print(f"    mirror {mirror_index}: screen {start_index + 1}/{MULTI_START_COUNT} "
+              f"({screened[-1]['seed_stack']} stack, seed {BH_SEED + start_index}) "
+              f"merit {screen.merit:.4e}  "
+              + "  ".join(f"{name} {100 * value:.2f}" for name, value in
+                          screened[-1]["screen_worst_violation"].items())
+              + f"  [{screened[-1]['screen_time_s']:.0f}s]", flush=True)
+
+    ranked = sorted(screened, key=lambda entry: entry["screen_merit"])
+    screen_merits = np.array([entry["screen_merit"] for entry in screened])
+    print(f"    mirror {mirror_index}: screened merits min {screen_merits.min():.4e} / "
+          f"median {np.median(screen_merits):.4e} / max {screen_merits.max():.4e} "
+          f"(spread ×{screen_merits.max() / screen_merits.min():.1f}); refining starts "
+          + ", ".join(str(entry["start"]) for entry in ranked[:MULTI_START_REFINE]),
+          flush=True)
+
+    best_result = None
+    for entry in ranked[:MULTI_START_REFINE]:
+        refined = design_mirror(*common, initial_layers=entry["layers"], seed=entry["seed"],
+                                warm_hops=REFINE_HOPS, warm_label=f"refine {entry['start']}")
+        entry["refined_merit"] = float(refined.merit)
+        print(f"    mirror {mirror_index}: refined start {entry['start']}: robust merit "
+              f"{refined.merit:.4e} (screen {entry['screen_merit']:.4e})", flush=True)
+        if best_result is None or refined.merit < best_result.merit:
+            best_result, best_entry = refined, entry
+
+    best_result.start = f"multi-start (start {best_entry['start']})"
+    best_result.multi_start = dict(
+        count=MULTI_START_COUNT, refined=MULTI_START_REFINE,
+        screen_display_hops=SCREEN_DISPLAY_HOPS, screen_ramp_hops=SCREEN_RAMP_HOPS,
+        refine_hops=REFINE_HOPS, winner=best_entry["start"],
+        starts=[{key: value for key, value in entry.items() if key != "layers"}
+                for entry in screened])
+    return best_result
 
 
 # ── Per-mirror angular report ────────────────────────────────────────────────
@@ -1446,6 +1573,8 @@ def _result_to_dict(result) -> dict:
     return {
         "merit": float(result.merit),
         "start": result.start,
+        "seed": result.seed,
+        "multi_start": result.multi_start,
         "selected_stage": result.selected_stage,
         "basin_merit": result.basin_merit,
         "polish_merit": result.polish_merit,
@@ -1557,6 +1686,11 @@ def main():
           f"{len(SUPPRESSION_WEIGHT_RAMP) + 1}×{RAMP_HOPS} ramp hops step {RAMP_STEPSIZE:g}, "
           f"T={BH_TEMPERATURE:g}, robust lbfgs polish {POLISH_MAX_ITERATIONS} "
           f"({ROBUST_OPTIMIZATION_SAMPLES} samples)")
+    print("multi-start   : "
+          + (f"{MULTI_START_COUNT} screened starts ({SCREEN_DISPLAY_HOPS} display + "
+             f"{SCREEN_RAMP_HOPS}/stage hops), best {MULTI_START_REFINE} refined "
+             f"({REFINE_HOPS} hops + polish); hop seed {BH_SEED}+start"
+             if MULTI_START_COUNT > 1 else f"off (hop seed {BH_SEED})"))
     print("warm start    : "
           + (f"from previous mirror, {WARM_START_HOPS} final-weight hops"
              + (" (+ fresh run, keep better)" if WARM_START_COMPARE_FRESH else "")
@@ -1579,10 +1713,15 @@ def main():
         warm_layers = previous_layers if WARM_START_FROM_PREVIOUS else None
         if warm_layers is not None:
             print(f"    warm start from mirror {previous_index}'s design", flush=True)
-        result = design_mirror(
-            mirror_index, wavelengths_nm, reflectance, (aoi_min, aoi_max),
-            band, sampling, glass, seed_thickness_high, seed_thickness_low,
-            initial_layers=warm_layers)
+        if warm_layers is None and MULTI_START_COUNT > 1:
+            result = multi_start_design_mirror(
+                mirror_index, wavelengths_nm, reflectance, (aoi_min, aoi_max),
+                band, sampling, glass, seed_thickness_high, seed_thickness_low)
+        else:
+            result = design_mirror(
+                mirror_index, wavelengths_nm, reflectance, (aoi_min, aoi_max),
+                band, sampling, glass, seed_thickness_high, seed_thickness_low,
+                initial_layers=warm_layers)
         if warm_layers is not None and WARM_START_COMPARE_FRESH:
             fresh_result = design_mirror(
                 mirror_index, wavelengths_nm, reflectance, (aoi_min, aoi_max),
@@ -1738,6 +1877,13 @@ def main():
             },
             "polish": {"method": "lbfgs", "max_iterations": POLISH_MAX_ITERATIONS,
                        "robust_samples": ROBUST_OPTIMIZATION_SAMPLES},
+            "bh_seed": BH_SEED,
+            "multi_start": {"count": MULTI_START_COUNT, "refine": MULTI_START_REFINE,
+                            "screen_display_hops": SCREEN_DISPLAY_HOPS,
+                            "screen_ramp_hops": SCREEN_RAMP_HOPS,
+                            "refine_hops": REFINE_HOPS,
+                            "random_seed_high_nm": list(RANDOM_SEED_HIGH_NM),
+                            "random_seed_low_nm": list(RANDOM_SEED_LOW_NM)},
             "warm_start": {"from_previous": WARM_START_FROM_PREVIOUS,
                            "hops": WARM_START_HOPS,
                            "compare_fresh": WARM_START_COMPARE_FRESH,
