@@ -35,8 +35,8 @@ mirror in the stack**, hands Atlas everything it needs to find its coating:
 
 The first mirror is designed in stages: basin hopping on the display alone,
 then warm-started basin hopping through ``SUPPRESSION_WEIGHT_RAMP`` up to
-``SUPPRESSION_WEIGHT``, then a robust L-BFGS polish under the ±1% thickness
-tolerance. With ``WARM_START_FROM_PREVIOUS`` every later mirror starts from the
+``SUPPRESSION_WEIGHT``, then a robust L-BFGS polish under the manufacturer's
+per-layer thickness tolerance. With ``WARM_START_FROM_PREVIOUS`` every later mirror starts from the
 previous mirror's design and runs only the final-weight stage and the polish
 (``examples/sweep_coating_film_count.py`` sweeps ``NUM_SEED_FILMS`` on one
 mirror). Each design then gets:
@@ -45,8 +45,8 @@ mirror). Each design then gets:
   display Rs per LED color, worst / mean reflectance per suppression region
   (and where it sits), the two-reflection ghost product, and the unconstrained
   angles below the first region; printed, saved in the JSON, and plotted;
-- a **tolerance analysis** — scrambled-Sobol Monte Carlo of bounded ±1%
-  thickness and Gaussian index errors, scoring display Rs (yield, judged on
+- a **tolerance analysis** — scrambled-Sobol Monte Carlo of bounded per-layer
+  thickness (manufacturer's ± limit) and Gaussian index errors, scoring display Rs (yield, judged on
   the wavelengths ``TOLERANCE_SPEC_WAVELENGTHS`` selects; projector-weighted
   RMS) and the worst suppressed reflectance (percentiles).
 
@@ -143,6 +143,12 @@ class CoatingMaterials:
     robust polish and the Monte Carlo. The bounds must lie inside the measured
     recipe range: outside it Atlas clamps the index, its gradient is zero and
     the optimizer cannot move it.
+
+    The manufacturer's per-layer thickness tolerance is a hard ± limit, set by
+    exactly one of ``thickness_tolerance_nm`` (absolute, the same for every
+    film) or ``thickness_tolerance_fraction`` (relative to each film's nominal
+    thickness). The robust polish uses ``limit / ATLAS_TOLERANCE_SIGMA_DIVISOR``
+    as its Gaussian 1σ; the Monte Carlo draws uniformly within ±limit.
     """
     name: str
     high_index_material_path: str
@@ -152,6 +158,19 @@ class CoatingMaterials:
     high_index_bounds: tuple[float, float] | None = None
     low_index_bounds: tuple[float, float] | None = None
     index_tolerance: float = 0.005
+    thickness_tolerance_nm: float | None = None
+    thickness_tolerance_fraction: float | None = None
+
+    def thickness_limit_nm(self, thickness_nm: float) -> float:
+        """Hard ± thickness limit (nm) of a film with this nominal thickness."""
+        if self.thickness_tolerance_nm is not None:
+            return float(self.thickness_tolerance_nm)
+        return float(thickness_nm) * float(self.thickness_tolerance_fraction)
+
+    def describe_thickness_tolerance(self) -> str:
+        if self.thickness_tolerance_nm is not None:
+            return f"±{self.thickness_tolerance_nm:g} nm per layer"
+        return f"±{100 * self.thickness_tolerance_fraction:g}% of each layer"
 
     @staticmethod
     def _resolve(path: str) -> Material:
@@ -193,7 +212,14 @@ class CoatingMaterials:
                      .index_at(wavelength_nm).real)
 
     def validate(self) -> None:
-        """Check tunable seeds and bounds against the measured recipe range."""
+        """Check the thickness tolerance, and tunable seeds/bounds against the recipes."""
+        if (self.thickness_tolerance_nm is None) == (self.thickness_tolerance_fraction is None):
+            raise ValueError(f"{self.name}: set exactly one of thickness_tolerance_nm or "
+                             "thickness_tolerance_fraction")
+        tolerance = (self.thickness_tolerance_nm if self.thickness_tolerance_nm is not None
+                     else self.thickness_tolerance_fraction)
+        if not tolerance > 0:
+            raise ValueError(f"{self.name}: thickness tolerance must be positive, got {tolerance}")
         for is_high, label in ((True, "high"), (False, "low")):
             material = self.high_index_material if is_high else self.low_index_material
             if not material.is_tunable:
@@ -228,8 +254,15 @@ class CoatingMaterials:
             "low_index_bounds": (list(self.low_index_bounds)
                                  if self.low_index_bounds else None),
             "index_tolerance": self.index_tolerance,
+            "thickness_tolerance_nm": self.thickness_tolerance_nm,
+            "thickness_tolerance_fraction": self.thickness_tolerance_fraction,
+            "thickness_tolerance": self.describe_thickness_tolerance(),
         }
 
+
+# Per-manufacturer thickness tolerances (hard ± per layer):
+#   Optowide — ±1 nm on every layer (vendor spec, 2026-12-22);
+#   Balzers, PLD — no vendor figure yet: ±1% of each layer (the former default).
 
 # Fixed-dispersion Balzers films: thickness is the only design variable, and
 # the index is not perturbed by the robust polish or the Monte Carlo.
@@ -237,6 +270,7 @@ BALZERS = CoatingMaterials(
     name="balzers",
     high_index_material_path="balzers.Nb2O5",
     low_index_material_path="balzers.SiO2",     # or "balzers.Al2O3"
+    thickness_tolerance_fraction=0.01,
 )
 
 # Fixed-dispersion Balzers Nb2O5/Al2O3. SiO2 (n ≈ 1.47) in BASF2 glass
@@ -248,18 +282,21 @@ BALZERS_AL2O3 = CoatingMaterials(
     name="balzers_al2o3",
     high_index_material_path="balzers.Nb2O5",
     low_index_material_path="balzers.Al2O3",
+    thickness_tolerance_fraction=0.01,
 )
 
 OPTOWIDE = CoatingMaterials(
     name="optowide",
     high_index_material_path="optowide.Nb2O5",
     low_index_material_path="optowide.SiO2",
+    thickness_tolerance_nm=1.0,
 )
 
 OPTOWIDE_AL2O3 = CoatingMaterials(
     name="optowide",
     high_index_material_path="optowide.Nb2O5",
     low_index_material_path="optowide.Al2O3",
+    thickness_tolerance_nm=1.0,
 )
 
 # Tunable PLD films (LAM recipes): each film's index is a design variable.
@@ -277,6 +314,7 @@ PLD = CoatingMaterials(
     high_index_bounds=(2.40, 2.50),
     low_index_bounds=(1.48, 1.66),
     index_tolerance=0.005,
+    thickness_tolerance_fraction=0.01,
 )
 
 # COATING_MATERIALS = PLD         # ← switch to PLD for the tunable stack
@@ -289,10 +327,10 @@ COATING_MATERIALS = OPTOWIDE_AL2O3   # no SiO2 TIR in the 60–75° band
 # index films thin (at the lower bound) and the low-index spacers at QWOT
 # computed from the low-index material's real index.
 SEED_THICKNESS_HIGH_NM = THICKNESS_BOUNDS_NM[0]
-# Manufacturing thickness (height) tolerance is a hard ±1% of each film's
-# nominal thickness. Atlas expresses tolerances as Gaussian 1σ values, so its
-# robust optimizer uses one third of that layer-specific hard limit.
-THICKNESS_TOLERANCE_PLUS_MINUS_FRACTION = 0.01
+# Manufacturing thickness (height) tolerance: a hard ± limit per layer, set
+# per manufacturer on COATING_MATERIALS (thickness_tolerance_nm / _fraction).
+# Atlas expresses tolerances as Gaussian 1σ values, so its robust optimizer
+# uses limit / ATLAS_TOLERANCE_SIGMA_DIVISOR.
 ATLAS_TOLERANCE_SIGMA_DIVISOR = 3.0
 # The index 1σ lives on COATING_MATERIALS.index_tolerance — it only applies to
 # tunable-index films. Fixed-dispersion films (Balzers/MoveOn) are not perturbed
@@ -646,8 +684,8 @@ def _sample_curve_for_print(wavelengths_nm, reflectance, num=9):
 
 
 def _atlas_thickness_sigma_nm(thickness_nm: float) -> float:
-    """Atlas Gaussian 1σ corresponding to the hard relative thickness limit."""
-    return (float(thickness_nm) * THICKNESS_TOLERANCE_PLUS_MINUS_FRACTION
+    """Atlas Gaussian 1σ for a film: its manufacturer's hard ± limit / divisor."""
+    return (COATING_MATERIALS.thickness_limit_nm(thickness_nm)
             / ATLAS_TOLERANCE_SIGMA_DIVISOR)
 
 
@@ -742,7 +780,7 @@ def build_mirror_target(target_wavelengths_nm, target_reflectance, aoi_range,
 
 
 def _rebase_tolerances(layers):
-    """Rebase each film's ±1% sigma on its current thickness (in place)."""
+    """Rebase each film's tolerance sigma on its current thickness (in place)."""
     for layer in layers[1:-1]:
         layer.thickness_tolerance = _atlas_thickness_sigma_nm(layer.thickness)
     return layers
@@ -924,8 +962,8 @@ def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
     2. warm-started basin hopping through ``SUPPRESSION_WEIGHT_RAMP`` up to
        ``SUPPRESSION_WEIGHT`` — raising the weight gradually keeps the design in
        the display-fitting basin instead of jumping straight to suppression;
-    3. robust L-BFGS polish of the final multi-target merit under the ±1%
-       thickness tolerance.
+    3. robust L-BFGS polish of the final multi-target merit under the
+       manufacturer's per-layer thickness tolerance.
 
     Warm start (``initial_layers`` = a previous mirror's final layers): only
     the final-weight stage (``WARM_START_HOPS`` small hops), then the polish.
@@ -1038,7 +1076,7 @@ def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
     result.start = "fresh" if initial_layers is None else "warm"
     result.seed = seed
     result.multi_start = None
-    # Ensure the exported recipe records ±1% relative to its final thickness.
+    # Ensure the exported recipe records the tolerance at its final thickness.
     _rebase_tolerances(result.layers)
 
     stack = Stack(layers=result.layers)
@@ -1281,8 +1319,11 @@ def _layer_to_dict(layer) -> dict:
     return {
         "material": layer.material.name,
         "thickness_nm": float(layer.thickness),
+        "thickness_tolerance_plus_minus_nm": COATING_MATERIALS.thickness_limit_nm(
+            layer.thickness),
         "thickness_tolerance_plus_minus_percent": (
-            100.0 * THICKNESS_TOLERANCE_PLUS_MINUS_FRACTION),
+            100.0 * COATING_MATERIALS.thickness_limit_nm(layer.thickness)
+            / float(layer.thickness)),
         "atlas_thickness_sigma_nm": float(layer.thickness_tolerance),
         "refractive_index": (None if layer.refractive_index is None
                              else float(layer.refractive_index)),
@@ -1528,8 +1569,8 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
     sampler = qmc.Sobol(d=dimension, scramble=True, seed=seed)
     unit_samples = sampler.random_base2(
         m=int(np.log2(TOLERANCE_VALIDATION_SAMPLES)))
-    thickness_limits_nm = (
-        base_thicknesses * THICKNESS_TOLERANCE_PLUS_MINUS_FRACTION)
+    thickness_limits_nm = np.array([COATING_MATERIALS.thickness_limit_nm(thickness)
+                                    for thickness in base_thicknesses])
     thickness_error = (
         2.0 * unit_samples[:, :num_thicknesses] - 1.0
     ) * thickness_limits_nm[None, :]
@@ -1614,10 +1655,9 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
         "sampling": "scrambled Sobol",
         "seed": seed,
         "thickness_error_distribution": "uniform bounded",
-        "thickness_plus_minus_fraction": (
-            THICKNESS_TOLERANCE_PLUS_MINUS_FRACTION),
-        "thickness_plus_minus_percent": (
-            100.0 * THICKNESS_TOLERANCE_PLUS_MINUS_FRACTION),
+        "thickness_tolerance": COATING_MATERIALS.describe_thickness_tolerance(),
+        "thickness_plus_minus_nm": COATING_MATERIALS.thickness_tolerance_nm,
+        "thickness_plus_minus_fraction": COATING_MATERIALS.thickness_tolerance_fraction,
         "per_layer_thickness_plus_minus_nm": thickness_limits_nm.tolist(),
         "index_error_distribution": "Gaussian",
         "index_sigma": (COATING_MATERIALS.index_tolerance
@@ -1820,6 +1860,9 @@ def main():
           + (f"from previous mirror, {WARM_START_HOPS} final-weight hops"
              + (" (+ fresh run, keep better)" if WARM_START_COMPARE_FRESH else "")
              if WARM_START_FROM_PREVIOUS else "off (every mirror fresh)"))
+    print(f"thickness tol : {COATING_MATERIALS.describe_thickness_tolerance()} "
+          f"({COATING_MATERIALS.name}); robust polish σ = limit/{ATLAS_TOLERANCE_SIGMA_DIVISOR:g}, "
+          f"Monte Carlo uniform within ±limit")
     print(f"display spec  : max |Rs−target| ≤ {100 * TOLERANCE_MAX_RS_ERROR:.1f}pp on "
           f"{TOLERANCE_SPEC_WAVELENGTHS} wavelengths (band margin {BAND_MARGIN_NM:g} nm)\n")
 
@@ -1986,12 +2029,11 @@ def main():
             },
             "thickness_bounds_nm": list(THICKNESS_BOUNDS_NM),
             "tolerances": {
-                "thickness_plus_minus_fraction": (
-                    THICKNESS_TOLERANCE_PLUS_MINUS_FRACTION),
-                "thickness_plus_minus_percent": (
-                    100.0 * THICKNESS_TOLERANCE_PLUS_MINUS_FRACTION),
+                "thickness_tolerance": COATING_MATERIALS.describe_thickness_tolerance(),
+                "thickness_plus_minus_nm": COATING_MATERIALS.thickness_tolerance_nm,
+                "thickness_plus_minus_fraction": COATING_MATERIALS.thickness_tolerance_fraction,
                 "atlas_sigma_definition": (
-                    "one third of 1% of each nominal film thickness"),
+                    f"the per-layer hard limit / {ATLAS_TOLERANCE_SIGMA_DIVISOR:g}"),
                 "n_sigma": (COATING_MATERIALS.index_tolerance
                             if COATING_MATERIALS.is_tunable else None),
                 "robust_optimization_samples": ROBUST_OPTIMIZATION_SAMPLES,
