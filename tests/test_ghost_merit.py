@@ -5,7 +5,12 @@ import jax.numpy as jnp
 import numpy as np
 
 from apollo14.spectral import ConstantCurve, SumOfGaussiansCurve
-from helios.ghost_merit import GhostPenaltyConfig, ghost_penalty, mirror_luminous_reflectance
+from helios.ghost_merit import (
+    GhostPenaltyConfig,
+    ghost_penalty,
+    mirror_luminous_reflectance,
+    sun_ghost_visibility_np,
+)
 
 WAVELENGTHS = jnp.linspace(420e-9, 680e-9, 53)
 
@@ -52,3 +57,20 @@ def test_penalty_gradient_flows_to_amplitudes():
     gradient = jax.grad(penalty_of)(jnp.array([0.05, 0.10]))
     # d/dR mean((R/0.05)²) = 2R / (0.05² · M) with M = 2
     np.testing.assert_allclose(gradient, [0.05 / 0.0025, 0.10 / 0.0025], rtol=1e-5)
+
+
+def test_sun_ghost_visibility_peaks_near_550_and_falls_at_the_edges():
+    wavelengths_nm = np.arange(400.0, 701.0, 1.0)
+    visibility = sun_ghost_visibility_np(wavelengths_nm)
+    assert abs(float(visibility.max()) - 1.0) < 1e-3
+    assert 540 <= wavelengths_nm[visibility.argmax()] <= 560
+    # Blue/red edges are almost invisible relative to the peak.
+    assert float(sun_ghost_visibility_np([420.0])[0]) < 0.01
+    assert float(sun_ghost_visibility_np([680.0])[0]) < 0.02
+
+
+def test_sun_ghost_visibility_holds_99_percent_in_448_to_665():
+    wavelengths_nm = np.arange(400.0, 701.0, 0.5)
+    visibility = sun_ghost_visibility_np(wavelengths_nm)
+    inside = (wavelengths_nm >= 448) & (wavelengths_nm <= 665)
+    assert 0.985 <= visibility[inside].sum() / visibility.sum() <= 0.995

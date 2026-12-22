@@ -35,6 +35,30 @@ new coating results before relying on the exact exponent.
 from dataclasses import dataclass
 
 import jax.numpy as jnp
+import numpy as np
+
+from helios.merit import _D65_TABLE_NM, _D65_TABLE_SPD
+from helios.photometry import photopic_v_np
+
+
+def sun_ghost_visibility_np(wavelengths_nm) -> np.ndarray:
+    """How visible a sun ghost is per wavelength: daylight × photopic eye, peak 1.
+
+    ``D65(λ) · V(λ)``, normalized to its maximum over the D65 table range
+    (400–700 nm). A reflection R(λ) of sunlight is seen roughly in proportion
+    to ``visibility(λ) · R(λ)``: 99% of the visible brightness lies in
+    448–665 nm, and 420 nm is ~270× less visible than 550 nm.
+
+    Args:
+        wavelengths_nm: wavelengths in **nanometers** (clamped to 400–700 nm
+            for D65, which covers every band this is used on).
+    """
+    wavelengths_nm = np.asarray(wavelengths_nm, dtype=float)
+    table_nm = np.asarray(_D65_TABLE_NM, dtype=float)
+    table_spd = np.asarray(_D65_TABLE_SPD, dtype=float)
+    table_visibility = table_spd * photopic_v_np(table_nm)
+    daylight = np.interp(wavelengths_nm, table_nm, table_spd)
+    return daylight * photopic_v_np(wavelengths_nm) / table_visibility.max()
 
 
 @dataclass

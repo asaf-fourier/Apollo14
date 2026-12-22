@@ -27,7 +27,10 @@ mirror in the stack**, hands Atlas everything it needs to find its coating:
   display angles, each coating keeps unpolarized reflection low at
   ``SUPPRESSION_REGIONS`` (10–36° and 60–75° by default: the last and first
   reflections of the TIR ghosts traced in ``visualize_perseus_sun.py``), via an
-  Atlas ``MultiTarget``. Display Rp is not optimized, only reported.
+  Atlas ``MultiTarget``. Suppression spans ``SUPPRESSION_BAND_NM`` (440–660 nm)
+  weighted by sun × eye visibility (``SUPPRESSION_SPECTRAL_WEIGHTING``), so the
+  merit sees the reflection as perceived; reports add perceived metrics and a
+  perceived two-reflection sun ghost. Display Rp is not optimized, only reported.
   ``MONITORED_REGIONS`` are reported but not optimized (none by default).
 
 The first mirror is designed in stages: basin hopping on the display alone,
@@ -102,6 +105,7 @@ from apollo14.perseus import (
 )
 from apollo14.projector import FovGrid, PlayNitrideLed
 from apollo14.units import mm, nm
+from helios.ghost_merit import sun_ghost_visibility_np
 
 # ── Which optimizer output, which mirrors ───────────────────────────────────
 # REPORT_DIR = None → auto-pick the newest optimize_pupil_perseus run.
@@ -409,6 +413,26 @@ SUPPRESSION_REGIONS = [
 MONITORED_REGIONS = []
 SUPPRESSION_NUM_WAVELENGTHS = 40
 SUPPRESSION_AGGREGATE = "soft_max"  # a ghost is as visible as its worst angle
+# Spectrum of the suppression targets. The ghosts are sunlight seen by a
+# daylight-adapted eye, so what matters is sun × eye (D65·V(λ),
+# helios.ghost_merit.sun_ghost_visibility_np): 99% of the visible ghost lies in
+# 448–665 nm and 420 nm is ~270× less visible than 550 nm, yet the worst
+# reflections kept landing at 420–446 nm (2026-12-17/20 runs).
+#   SUPPRESSION_BAND_NM — wavelengths suppressed (440–660 nm holds 99.1% of the
+#       visible ghost; the old band was the target's full 420–680 nm);
+#   SUPPRESSION_SPECTRAL_WEIGHTING — "sun_eye": the merit sees visibility·R,
+#       the *perceived* reflection, so it works hardest where the ghost is
+#       visible; "flat": every wavelength counts equally (the old behavior).
+SUPPRESSION_BAND_NM = (440.0, 660.0)
+SUPPRESSION_SPECTRAL_WEIGHTING = "sun_eye"   # "sun_eye" | "flat"
+# Floor on the sun_eye visibility the optimizer sees: v_eff = floor +
+# (1 − floor)·v. Pure luminance weighting (floor 0) gives the band edges weight
+# ~1e-26 under the soft max, and a smoke run promptly put an 87% reflection at
+# 440 nm / 10–36° — dim in luminance but a saturated violet sun ghost (color
+# is not in V(λ)). With 0.1 nothing in the band counts less than 10% of the
+# peak, so an edge reflection of R costs like 0.1·R at 550 nm. Perceived
+# metrics in the reports always use the true visibility (no floor).
+SUPPRESSION_VISIBILITY_FLOOR = 0.1
 # An unsuppressed region's loss (~R² ≈ 0.25) dwarfs the display loss (~5e-5),
 # so the weight is small; 1e-2 was chosen from the 2026-11-10 log sweep (best
 # 10–36° suppression and lowest ghost product, display Rs still ≈ target).
@@ -655,9 +679,48 @@ def _seed_layers(materials: CoatingMaterials, thickness_high, thickness_low,
 
 # ── Multi-target spec for one mirror ─────────────────────────────────────────
 
+def suppression_wavelengths_nm() -> np.ndarray:
+    """Sample wavelengths of every suppression target (and its tolerance check)."""
+    return np.linspace(*SUPPRESSION_BAND_NM, SUPPRESSION_NUM_WAVELENGTHS)
+
+
+def ghost_visibility(wavelengths_nm) -> np.ndarray:
+    """Per-wavelength visibility the suppression targets optimize (peak 1).
+
+    ``"sun_eye"``: daylight × photopic eye, floored at
+    ``SUPPRESSION_VISIBILITY_FLOOR``; ``"flat"``: ones.
+    """
+    if SUPPRESSION_SPECTRAL_WEIGHTING == "sun_eye":
+        floor = SUPPRESSION_VISIBILITY_FLOOR
+        return floor + (1.0 - floor) * sun_ghost_visibility_np(wavelengths_nm)
+    if SUPPRESSION_SPECTRAL_WEIGHTING == "flat":
+        return np.ones(np.shape(wavelengths_nm))
+    raise ValueError(f"SUPPRESSION_SPECTRAL_WEIGHTING must be 'sun_eye' or 'flat', "
+                     f"got {SUPPRESSION_SPECTRAL_WEIGHTING!r}")
+
+
+def _suppression_sample_weights(soft_max_power: float) -> list[float]:
+    """Atlas per-wavelength weights that make the merit see ``visibility · R``.
+
+    Atlas weights multiply each sample's *loss term*, not its residual: a mean
+    sums ``w·R²`` and a soft max sums ``w·R^(2p)``. So the visibility ``v`` is
+    raised to the same power — ``v²`` (mean) or ``v^(2p)`` (soft max) — which
+    makes the region loss the mean / soft max of ``(v·R)²``. A plain ``w = v``
+    would only scale a soft max by ``v^(1/p)``: 420 nm, ~270× less visible,
+    would count just ~2× less (p = 8).
+    """
+    visibility = ghost_visibility(suppression_wavelengths_nm())
+    exponent = 2.0 * soft_max_power if SUPPRESSION_AGGREGATE == "soft_max" else 2.0
+    return (visibility ** exponent).tolist()
+
+
 def build_mirror_target(target_wavelengths_nm, target_reflectance, aoi_range,
                         band_nm, sampling, suppression_weight) -> MultiTarget:
-    """Display Rs (match R(λ)) + suppression regions (≤ 0)."""
+    """Display Rs (match R(λ)) + suppression regions (≤ 0).
+
+    The display target spans ``band_nm``; the suppression regions span
+    ``SUPPRESSION_BAND_NM``, weighted by ``SUPPRESSION_SPECTRAL_WEIGHTING``.
+    """
     def target_curve(wavelength_nm):
         return float(np.interp(wavelength_nm, target_wavelengths_nm, target_reflectance))
 
@@ -665,12 +728,15 @@ def build_mirror_target(target_wavelengths_nm, target_reflectance, aoi_range,
         Target(angles=aoi_range, num_angles=NUM_ANGLES, polarization=POLARIZATION,
                reflectance=target_curve, name="display Rs", **sampling),
     ]
+    soft_max_power = Target.__dataclass_fields__["soft_max_power"].default
+    suppression_weights = _suppression_sample_weights(soft_max_power)
     for region in SUPPRESSION_REGIONS:
         regions.append(Target(
-            wavelengths=band_nm, num_wavelengths=SUPPRESSION_NUM_WAVELENGTHS,
+            wavelength_points=suppression_wavelengths_nm().tolist(),
             angles=region["angles_deg"], num_angles=region["num_angles"],
             polarization=region.get("polarization", "both"), reflectance=0.0, goal="at_most",
-            aggregate=SUPPRESSION_AGGREGATE, weight=suppression_weight,
+            aggregate=SUPPRESSION_AGGREGATE, soft_max_power=soft_max_power,
+            weights=suppression_weights, weight=suppression_weight,
             name=region["name"]))
     return MultiTarget(regions=regions)
 
@@ -1078,7 +1144,9 @@ def angular_report(result, aoi_range, bands) -> dict:
     reflectance in each suppression region and where the worst sits;
     ``ghost_product`` — product of the worst (and mean) unpolarized R of all
     measured regions (suppressed + monitored), which is how a two-reflection
-    TIR ghost scales; ``unconstrained_low`` —
+    TIR ghost scales; ``perceived_ghost`` — that product per wavelength, seen
+    through sun × eye visibility (the ghost as perceived; per-region
+    ``perceived_*`` likewise); ``unconstrained_low`` —
     reflectance below the first suppression region, which no target covers.
     """
     stack = Stack(layers=result.layers)
@@ -1106,11 +1174,22 @@ def angular_report(result, aoi_range, bands) -> dict:
             rs_min=float(band_rs.min()), rs_max=float(band_rs.max()),
             rp_mean=float(maps["p"][in_band][:, display].mean()))
 
+    # Perceived metrics always use the physical sun × eye visibility, whatever
+    # SUPPRESSION_SPECTRAL_WEIGHTING the optimizer used, so runs stay comparable.
+    visibility = sun_ghost_visibility_np(ANGULAR_WAVELENGTHS_NM)
+    in_suppression_band = ((SUPPRESSION_BAND_NM[0] <= ANGULAR_WAVELENGTHS_NM)
+                           & (SUPPRESSION_BAND_NM[1] >= ANGULAR_WAVELENGTHS_NM))
     regions = {}
+    angle_mean_by_region = []       # (λ,) angle-averaged unpolarized R per region
+    angle_worst_by_region = []      # (λ,) worst-angle unpolarized R per region
     for region in SUPPRESSION_REGIONS + MONITORED_REGIONS:
         mask = _angle_mask(*region["angles_deg"])
         unpolarized = maps["unpolarized"][:, mask]
         worst_wl, worst_angle = np.unravel_index(unpolarized.argmax(), unpolarized.shape)
+        perceived = visibility[:, None] * unpolarized
+        perceived_wl, perceived_angle = np.unravel_index(perceived.argmax(), perceived.shape)
+        angle_mean_by_region.append(unpolarized.mean(axis=1))
+        angle_worst_by_region.append(unpolarized.max(axis=1))
         regions[region["name"]] = dict(
             angles_deg=list(region["angles_deg"]),
             worst_unpolarized=float(unpolarized.max()),
@@ -1120,7 +1199,24 @@ def angular_report(result, aoi_range, bands) -> dict:
             worst_s=float(maps["s"][:, mask].max()),
             worst_p=float(maps["p"][:, mask].max()),
             fraction_above_3pct=float(np.mean(unpolarized > 0.03)),
+            worst_in_suppression_band=float(unpolarized[in_suppression_band].max()),
+            # visibility·R: the reflection as seen, in units of R at peak visibility.
+            perceived_worst=float(perceived.max()),
+            perceived_worst_at_nm=float(ANGULAR_WAVELENGTHS_NM[perceived_wl]),
+            perceived_worst_at_deg=float(ANGULAR_ANGLES_DEG[mask][perceived_angle]),
+            perceived_mean=float(visibility @ unpolarized.mean(axis=1) / visibility.sum()),
             optimized=region in SUPPRESSION_REGIONS)
+    # A sun ghost is two reflections at one wavelength (first at 60–75°, last at
+    # 10–36°), so its brightness is the per-wavelength product, seen through the
+    # sun × eye visibility: the mean uses angle-averaged R, the worst uses the
+    # worst angle of every region at the worst wavelength.
+    ghost_mean_per_wavelength = np.prod(angle_mean_by_region, axis=0)
+    ghost_worst_per_wavelength = np.prod(angle_worst_by_region, axis=0)
+    perceived_ghost = dict(
+        mean=float(visibility @ ghost_mean_per_wavelength / visibility.sum()),
+        worst=float((visibility * ghost_worst_per_wavelength).max()),
+        worst_at_nm=float(ANGULAR_WAVELENGTHS_NM[
+            (visibility * ghost_worst_per_wavelength).argmax()]))
     low_edge = min(region["angles_deg"][0] for region in SUPPRESSION_REGIONS)
     below = low_edge > ANGULAR_ANGLES_DEG
     metrics = dict(
@@ -1134,6 +1230,7 @@ def angular_report(result, aoi_range, bands) -> dict:
         ghost_product=dict(
             worst=float(np.prod([value["worst_unpolarized"] for value in regions.values()])),
             mean=float(np.prod([value["mean_unpolarized"] for value in regions.values()]))),
+        perceived_ghost=perceived_ghost,
         unconstrained_low=dict(
             angles_deg=[0.0, float(low_edge)],
             max_unpolarized=float(maps["unpolarized"][:, below].max()) if below.any() else None,
@@ -1154,12 +1251,20 @@ def _print_angular_summary(metrics) -> None:
         print(f"             {name}{'' if values.get('optimized', True) else ' (not optimized)'}: worst {100 * values['worst_unpolarized']:.2f}% "
               f"@ {values['worst_at_nm']:.0f} nm/{values['worst_at_deg']:.0f}°, "
               f"mean {100 * values['mean_unpolarized']:.2f}% "
-              f"(Rs {100 * values['worst_s']:.2f}%, Rp {100 * values['worst_p']:.2f}%)")
+              f"(Rs {100 * values['worst_s']:.2f}%, Rp {100 * values['worst_p']:.2f}%); "
+              f"in {SUPPRESSION_BAND_NM[0]:.0f}–{SUPPRESSION_BAND_NM[1]:.0f} nm worst "
+              f"{100 * values['worst_in_suppression_band']:.2f}%; "
+              f"perceived worst {100 * values['perceived_worst']:.2f}% "
+              f"@ {values['perceived_worst_at_nm']:.0f} nm, "
+              f"perceived mean {100 * values['perceived_mean']:.2f}%")
     low = metrics["unconstrained_low"]
     if low["max_unpolarized"] is not None:
         print(f"             unconstrained {low['angles_deg'][0]:.0f}–{low['angles_deg'][1]:.0f}°: "
               f"max {100 * low['max_unpolarized']:.2f}%, mean {100 * low['mean_unpolarized']:.2f}%;"
               f" ghost product worst {metrics['ghost_product']['worst']:.4f}")
+    ghost = metrics["perceived_ghost"]
+    print(f"             perceived sun ghost (sun × eye): mean {100 * ghost['mean']:.3f}%, "
+          f"worst {100 * ghost['worst']:.3f}% @ {ghost['worst_at_nm']:.0f} nm")
 
 
 # ── Serialize one Atlas result ───────────────────────────────────────────────
@@ -1447,22 +1552,27 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
     spec_mask = _display_spec_mask(result.wavelengths_nm)
     spectrum_weights = _display_spectrum_weights(result.wavelengths_nm)
 
-    suppression_grids = [
-        (jnp.asarray(np.linspace(*band_nm, SUPPRESSION_NUM_WAVELENGTHS)) * 1e-9,
-         jnp.deg2rad(jnp.linspace(*region["angles_deg"], region["num_angles"])))
-        for region in SUPPRESSION_REGIONS]
+    # Same wavelengths the suppression targets use; the perceived worst weights
+    # each one by sun × eye visibility (always physical, like angular_report).
+    region_wavelengths = jnp.asarray(suppression_wavelengths_nm()) * 1e-9
+    region_visibility = jnp.asarray(sun_ghost_visibility_np(suppression_wavelengths_nm()))
+    suppression_angles = [jnp.deg2rad(jnp.linspace(*region["angles_deg"], region["num_angles"]))
+                          for region in SUPPRESSION_REGIONS]
 
     def evaluate_one(thicknesses, indices):
         reflectance, _ = compute_rt_polarized(
             stack, wavelengths, angles, thicknesses, indices, fixed_nk_data)
         suppression_worst = []
-        for region_wavelengths, region_angles in suppression_grids:
+        suppression_perceived_worst = []
+        for region_angles in suppression_angles:
             region_reflectance, _ = compute_rt_polarized(
                 stack, region_wavelengths, region_angles, thicknesses, indices,
                 fixed_nk_data)
-            suppression_worst.append(jnp.max(
-                0.5 * (region_reflectance[..., 0] + region_reflectance[..., 1])))
-        return reflectance, jnp.stack(suppression_worst)
+            unpolarized = 0.5 * (region_reflectance[..., 0] + region_reflectance[..., 1])
+            suppression_worst.append(jnp.max(unpolarized))
+            suppression_perceived_worst.append(jnp.max(region_visibility[:, None] * unpolarized))
+        return (reflectance, jnp.stack(suppression_worst),
+                jnp.stack(suppression_perceived_worst))
 
     evaluate_batch = jax.jit(jax.vmap(evaluate_one))
     sample_rmse = []
@@ -1471,15 +1581,17 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
     sample_weighted_rmse = []
     sample_p_max = []
     sample_suppression_worst = []
+    sample_suppression_perceived_worst = []
     for start in range(0, TOLERANCE_VALIDATION_SAMPLES,
                        TOLERANCE_VALIDATION_BATCH_SIZE):
         stop = min(start + TOLERANCE_VALIDATION_BATCH_SIZE,
                    TOLERANCE_VALIDATION_SAMPLES)
-        reflectance, suppression_worst = evaluate_batch(
+        reflectance, suppression_worst, suppression_perceived_worst = evaluate_batch(
             jnp.asarray(thickness_samples[start:stop]),
             jnp.asarray(index_samples[start:stop]))
         reflectance = np.asarray(reflectance)
         sample_suppression_worst.append(np.asarray(suppression_worst))
+        sample_suppression_perceived_worst.append(np.asarray(suppression_perceived_worst))
         s_error = reflectance[..., 0] - target[None, :, :]
         sample_rmse.append(np.sqrt(np.mean(np.square(s_error), axis=(1, 2))))
         sample_max_error.append(np.max(np.abs(s_error), axis=(1, 2)))
@@ -1494,6 +1606,7 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
     sample_weighted_rmse = np.concatenate(sample_weighted_rmse)
     sample_p_max = np.concatenate(sample_p_max)
     sample_suppression_worst = np.concatenate(sample_suppression_worst)
+    sample_suppression_perceived_worst = np.concatenate(sample_suppression_perceived_worst)
     percentiles = [50, 90, 95, 99, 100]
 
     return {
@@ -1531,9 +1644,17 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
         "rp_max_percentiles": {
             str(p): float(np.percentile(sample_p_max, p)) for p in percentiles
         },
+        "suppression_band_nm": list(SUPPRESSION_BAND_NM),
         "suppression_worst_unpolarized_percentiles": {
             region["name"]: {
                 str(p): float(np.percentile(sample_suppression_worst[:, region_idx], p))
+                for p in percentiles}
+            for region_idx, region in enumerate(SUPPRESSION_REGIONS)
+        },
+        "suppression_perceived_worst_percentiles": {
+            region["name"]: {
+                str(p): float(np.percentile(
+                    sample_suppression_perceived_worst[:, region_idx], p))
                 for p in percentiles}
             for region_idx, region in enumerate(SUPPRESSION_REGIONS)
         },
@@ -1678,7 +1799,11 @@ def main():
           + (" (monitored only: " + ", ".join(
               f"{region['angles_deg'][0]:.0f}–{region['angles_deg'][1]:.0f}°"
               for region in MONITORED_REGIONS) + ")" if MONITORED_REGIONS else "")
-          + f", unpolarized, {band[0]:.0f}–{band[1]:.0f} nm, weight {SUPPRESSION_WEIGHT:g} "
+          + f", unpolarized, {SUPPRESSION_BAND_NM[0]:.0f}–{SUPPRESSION_BAND_NM[1]:.0f} nm "
+            f"({SUPPRESSION_SPECTRAL_WEIGHTING} weighting"
+          + (f", floor {SUPPRESSION_VISIBILITY_FLOOR:g}"
+             if SUPPRESSION_SPECTRAL_WEIGHTING == "sun_eye" else "")
+          + f"), weight {SUPPRESSION_WEIGHT:g} "
             f"(ramp {', '.join(f'{w:g}' for w in SUPPRESSION_WEIGHT_RAMP)})")
     print(f"budget/mirror : basin_hopping {BH_MAX_ITERATIONS}×{BH_LOCAL_MAXITER} "
           f"(ftol {BH_LOCAL_TOL:g}) display-only"
@@ -1761,7 +1886,11 @@ def main():
               f"median / 95th percentile: "
               + ", ".join(f"{name} {100 * values['50']:.2f}% / {100 * values['95']:.2f}%"
                           for name, values in result.tolerance_validation[
-                              "suppression_worst_unpolarized_percentiles"].items()))
+                              "suppression_worst_unpolarized_percentiles"].items())
+              + "; perceived: "
+              + ", ".join(f"{name} {100 * values['50']:.2f}% / {100 * values['95']:.2f}%"
+                          for name, values in result.tolerance_validation[
+                              "suppression_perceived_worst_percentiles"].items()))
 
         if SAVE_PER_MIRROR_PLOTS:
             save_mirror_plot_html(
@@ -1819,8 +1948,10 @@ def main():
                 "regions": [dict(name=region["name"], angles_deg=list(region["angles_deg"]),
                                  num_angles=region["num_angles"],
                                  polarization=region.get("polarization", "both"),
-                                 wavelengths_nm=list(band),
+                                 wavelengths_nm=list(SUPPRESSION_BAND_NM),
                                  num_wavelengths=SUPPRESSION_NUM_WAVELENGTHS,
+                                 spectral_weighting=SUPPRESSION_SPECTRAL_WEIGHTING,
+                                 visibility_floor=SUPPRESSION_VISIBILITY_FLOOR,
                                  goal="at_most 0", aggregate=SUPPRESSION_AGGREGATE)
                             for region in SUPPRESSION_REGIONS],
                 "monitored_regions": [dict(name=region["name"],
@@ -1904,7 +2035,8 @@ def main():
     print(f"{'mirror':>6}  {'films':>5}  {'merit':>11}  {'target R':>12}  "
           f"{'display Rs':>13}  {'Rp max':>6}  "
           + "  ".join(f"{name + ' worst':>21}" for name in region_names)
-          + f"  {'yield':>6}")
+          + "  ".join(f"  {name + ' perceived':>25}" for name in region_names)
+          + f"  {'seen ghost':>10}  {'yield':>6}")
     for record in mirror_records:
         target_values = record["target_reflectance"]["values"]
         metrics = record["result"]["angular"]["metrics"]
@@ -1916,6 +2048,9 @@ def main():
               f"{100 * metrics['display']['rp_max']:5.2f}%  "
               + "  ".join(f"{100 * metrics['regions'][name]['worst_unpolarized']:20.2f}%"
                           for name in region_names)
+              + "  ".join(f"  {100 * metrics['regions'][name]['perceived_worst']:24.2f}%"
+                          for name in region_names)
+              + f"  {100 * metrics['perceived_ghost']['mean']:9.3f}%"
               + f"  {record['result']['tolerance_validation']['yield_fraction']:6.1%}")
     print(f"\nSaved consolidated design: {design_path}")
     if SAVE_PER_MIRROR_PLOTS:

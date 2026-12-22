@@ -183,3 +183,38 @@ class TestPhotopicMerit:
         grads = jax.grad(lambda r: pupil_merit(r, 1.0, cfg))(response)
         assert grads.shape == response.shape
         assert jnp.any(grads != 0.0)
+
+
+# ── CIE D65 table (helios.merit) ────────────────────────────────────────────
+
+
+class TestD65Table:
+    """Guards the D65 SPD against transcription errors (665–700 nm was wrong
+    until 2026-12-22). Reference: CIE 015 D65, as in colour-science 0.4.7."""
+
+    def test_spot_values_match_cie(self):
+        import numpy as np
+
+        from helios.merit import _D65_TABLE_NM, _D65_TABLE_SPD
+        table = dict(zip(np.asarray(_D65_TABLE_NM).astype(int).tolist(),
+                         np.asarray(_D65_TABLE_SPD, dtype=float).tolist(), strict=True))
+        assert len(table) == 61 and min(table) == 400 and max(table) == 700
+        cie_reference = {400: 82.7549, 450: 117.008, 500: 109.354, 560: 100.0,
+                         600: 90.0062, 660: 80.2146, 665: 81.2462, 670: 82.2778,
+                         680: 78.2842, 690: 69.7213, 700: 71.6091}
+        for wavelength_nm, value in cie_reference.items():
+            assert abs(table[wavelength_nm] - value) < 1e-3, wavelength_nm
+
+    def test_white_point_through_cie_cmfs(self):
+        """D65 × CIE 1931 CMFs over the table's 400–700 nm range must land on
+        the reference chromaticity for that range (0.31267, 0.32933); the old
+        table gave x = 0.31261, so a wrong tail fails this."""
+        import numpy as np
+
+        from helios.merit import _D65_TABLE_NM, _D65_TABLE_SPD
+        from helios.photometry import cie1931_xyz_np
+        wavelengths_nm = np.asarray(_D65_TABLE_NM, dtype=float)
+        xyz = np.asarray(cie1931_xyz_np(np.asarray(_D65_TABLE_SPD, dtype=float)[None, :],
+                                        wavelengths_nm))[0]
+        chromaticity = xyz[:2] / xyz.sum()
+        np.testing.assert_allclose(chromaticity, [0.31267, 0.32933], atol=2e-5)
