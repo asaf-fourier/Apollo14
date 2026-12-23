@@ -17,6 +17,7 @@ import atlas
 import argparse
 import csv
 import hashlib
+import importlib.metadata
 import json
 import subprocess
 from datetime import UTC, datetime
@@ -24,6 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
+from apollo14.units import nm
 from helios.coating_analysis import (
     build_geometry_cache,
     combine_paths,
@@ -35,7 +37,7 @@ from helios.coating_analysis import (
 )
 
 # Import Atlas first, before the JAX-based tracer configures its backend.
-from helios.coating_tolerance import CoatingModel, perturb_parameters
+from helios.coating_tolerance import CoatingModel, perturb_parameters, thickness_limits_nm
 from helios.reports.coating_report import render_coating_report
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -78,7 +80,14 @@ def parse_args(argv=None):
         help="Hard uniform ±fraction; default saved design value",
     )
     parser.add_argument(
-        "--index-sigma", type=float, help="Gaussian recipe-index sigma; default saved design value"
+        "--thickness-nm",
+        type=float,
+        help="Hard uniform ±nm on every film (e.g. a vendor's absolute spec); overrides the design",
+    )
+    parser.add_argument(
+        "--index-sigma",
+        type=float,
+        help="Gaussian recipe-index sigma; default saved design value (0 for fixed-index films)",
     )
     parser.add_argument(
         "--thickness-correlation", choices=["independent", "wafer"], default="independent"
@@ -144,11 +153,28 @@ def _percentiles(values):
     )
 
 
-def _source_path(design, override):
+def _source_path(design, override, design_path):
+    """The pupil-optimizer run the coating was designed for.
+
+    The design stores it relative to the repo (``examples/reports/...``), which
+    breaks once runs are moved. Candidates, in order: ``--source-report``, the
+    stored path (absolute, or relative to the repo), and the same run name next
+    to the design's run folder — e.g. ``<root>/design_perseus_mirror_coating/<run>``
+    → ``<root>/optimize_pupil_perseus/<source run>`` — so moved run trees work.
+    """
     if override is not None:
         return override.resolve()
-    path = Path(design["source_report"])
-    return path if path.is_absolute() else PROJECT_ROOT / path
+    stored = Path(design["source_report"])
+    candidates = [stored if stored.is_absolute() else PROJECT_ROOT / stored]
+    if len(stored.parts) >= 2:
+        candidates.append(design_path.parent.parent.parent / stored.parts[-2] / stored.parts[-1])
+    for candidate in candidates:
+        if (candidate / "optimization_report.json").is_file():
+            return candidate.resolve()
+    raise FileNotFoundError(
+        f"Source optimization report {design['source_report']!r} not found (tried "
+        + ", ".join(str(candidate) for candidate in candidates)
+        + "); pass --source-report DIR")
 
 
 def _ratios(metrics, brightness, ideal_metrics, ideal_brightness):
@@ -164,7 +190,7 @@ def main(argv=None):
     args = parse_args(argv)
     design_path = (args.design or _latest_design_json()).resolve()
     design = json.loads(design_path.read_text())
-    source_dir = _source_path(design, args.source_report)
+    source_dir = _source_path(design, args.source_report, design_path)
     context = load_context(
         source_dir,
         wavelengths=args.wavelengths,
@@ -178,14 +204,28 @@ def main(argv=None):
     media_match = coating_media == {source_glass}
     count = len(records)
     tolerance = design["design_params"]["tolerances"]
-    fraction = (
-        tolerance["thickness_plus_minus_fraction"]
-        if args.thickness_fraction is None
-        else args.thickness_fraction
-    )
-    sigma = tolerance["n_sigma"] if args.index_sigma is None else args.index_sigma
-    if not np.isfinite(fraction) or not 0 <= fraction < 1 or not np.isfinite(sigma) or sigma < 0:
-        raise ValueError("Invalid thickness fraction or index sigma")
+    if args.thickness_fraction is not None and args.thickness_nm is not None:
+        raise ValueError("Pass at most one of --thickness-fraction and --thickness-nm")
+    if args.thickness_fraction is not None and not 0 <= args.thickness_fraction < 1:
+        raise ValueError("--thickness-fraction must be in [0, 1)")
+    if args.thickness_nm is not None and not (np.isfinite(args.thickness_nm)
+                                              and args.thickness_nm >= 0):
+        raise ValueError("--thickness-nm must be finite and >= 0")
+    # Per-film ± thickness limits: CLI override, else what the design saved per
+    # layer (absolute vendor specs such as Optowide's ±1 nm), else the design's
+    # relative fraction (older designs).
+    limits_by_mirror = {}
+    for record in records:
+        limits_by_mirror[record["index"]], limits_description = thickness_limits_nm(
+            record, fraction_override=args.thickness_fraction, nm_override=args.thickness_nm,
+            design_fraction=tolerance.get("thickness_plus_minus_fraction"))
+    # Index scatter is only defined for tunable-index films; the design stores
+    # null for fixed-dispersion materials, i.e. no index error is modelled.
+    saved_sigma = tolerance.get("n_sigma")
+    sigma = (args.index_sigma if args.index_sigma is not None
+             else 0.0 if saved_sigma is None else saved_sigma)
+    if not np.isfinite(sigma) or sigma < 0:
+        raise ValueError("Invalid index sigma")
     polarization = design["design_params"]["polarization"]
     default_polarization = {"s": 1.0, "p": 0.0, "unpolarized": 0.5}
     s_fraction = default_polarization[polarization] if args.s_fraction is None else args.s_fraction
@@ -207,7 +247,29 @@ def main(argv=None):
         actual_angles.max(),
         *(m["result"]["achieved_reflectance"]["angles_deg"][-1] for m in records),
     )
-    angles = np.linspace(lower - 1e-4, upper + 1e-4, args.coating_angles)
+    # Uniform grid over the actual span, plus the design's own sample angles, so
+    # the per-mirror Rs spec also sees the design's edge angles, where the Rs
+    # error usually peaks (the uniform grid alone missed 52.73° and read
+    # ~0.05 pp low, 2026-12-22).
+    design_angles = np.concatenate(
+        [m["result"]["achieved_reflectance"]["angles_deg"] for m in records])
+    angles = np.unique(np.concatenate(
+        [np.linspace(lower - 1e-4, upper + 1e-4, args.coating_angles), design_angles]))
+    # Wavelengths the per-mirror Rs spec is judged on (see the per-mirror loop).
+    display_spec = design["design_params"].get("display_spec", {})
+    emission_threshold = display_spec.get("emission_threshold", 0.10)
+    if display_spec.get("wavelengths", "emission") == "all":
+        spec_wavelengths = np.ones(wavelengths.shape, dtype=bool)
+        spec_description = "all trace wavelengths, design AOI range"
+    else:
+        spectrum_wavelengths, spectrum_radiance = map(np.asarray, context.projector.spectrum)
+        emission = np.interp(wavelengths * nm, spectrum_wavelengths, spectrum_radiance)
+        spec_wavelengths = emission / spectrum_radiance.max() >= emission_threshold
+        spec_description = (f"panel emission >= {emission_threshold:g} of peak "
+                            f"({int(spec_wavelengths.sum())} of {len(wavelengths)} nm samples), "
+                            "design AOI range")
+    if not spec_wavelengths.any():
+        raise ValueError("No wavelengths satisfy the display spec")
     grid_r = np.empty((args.samples + 1, count, len(wavelengths), len(angles), 2), dtype=np.float32)
     grid_t = np.empty_like(grid_r)
     mirror_details = []
@@ -226,7 +288,8 @@ def main(argv=None):
         outside = 0
         for sample in range(args.samples):
             thickness, index_values = perturb_parameters(
-                model.thicknesses, model.indices, rng, fraction, sigma, args.thickness_correlation
+                model.thicknesses, model.indices, rng, 0.0, sigma, args.thickness_correlation,
+                limits_nm=limits_by_mirror[record["index"]],
             )
             outside += model.outside_index_support(index_values)
             grid_r[sample + 1, index], grid_t[sample + 1, index] = model.evaluate(
@@ -245,13 +308,24 @@ def main(argv=None):
             record["target_reflectance"]["wavelengths_nm"],
             record["target_reflectance"]["values"],
         )
-        errors = np.max(np.abs(grid_r[:, index, ..., 0] - target[:, None]), axis=(1, 2))
+        # Judge Rs like the coating design does: only where the panel emits
+        # (≥ the design's emission threshold; LED band margins are fitted but
+        # not judged) and within the design's own AOI range. The full-band,
+        # widened-angle figure is kept for reference — at 420/680 nm the panel
+        # emits ~nothing, so errors there are invisible.
+        saved_angles = record["result"]["achieved_reflectance"]["angles_deg"]
+        in_design_angles = (angles >= saved_angles[0] - 1e-6) & (angles <= saved_angles[-1] + 1e-6)
+        rs_error = np.abs(grid_r[:, index, ..., 0] - target[None, :, None])
+        errors_full_band = np.max(rs_error, axis=(1, 2))
+        errors = np.max(rs_error[:, spec_wavelengths][:, :, in_design_angles], axis=(1, 2))
         mirror_details.append(
             {
                 "mirror": index,
                 "aoi_min_deg": float(actual_angles[index].min()),
                 "aoi_max_deg": float(actual_angles[index].max()),
                 "max_rs_error": float(errors[0]),
+                "max_rs_error_spec": spec_description,
+                "max_rs_error_full_band": float(errors_full_band[0]),
                 "max_absorption": float(np.max(1 - grid_r[0, index] - grid_t[0, index])),
                 "reconstruction_error": model.reconstruction_error,
                 "tolerance_pass_fraction": float(
@@ -300,9 +374,11 @@ def main(argv=None):
     nominal, nominal_contributions = combine_paths(
         cache, on_rays(grid_r[0]), on_rays(grid_t[0]), s_fraction
     )
-    ideal_metrics, ideal_brightness, ideal_color = response_metrics(ideal, context)
+    color_limit = args.maximum_color_shift
+    ideal_metrics, ideal_brightness, ideal_color = response_metrics(
+        ideal, context, color_limit=color_limit)
     nominal_metrics, nominal_brightness, nominal_color = response_metrics(
-        nominal, context, reference=ideal
+        nominal, context, reference=ideal, color_limit=color_limit
     )
     _ratios(nominal_metrics, nominal_brightness, ideal_metrics, ideal_brightness)
     sample_metrics = []
@@ -317,7 +393,8 @@ def main(argv=None):
             s_fraction,
             per_mirror=False,
         )
-        metrics, brightness, color = response_metrics(response, context, reference=ideal)
+        metrics, brightness, color = response_metrics(
+            response, context, reference=ideal, color_limit=color_limit)
         _ratios(metrics, brightness, ideal_metrics, ideal_brightness)
         passed = (
             media_match
@@ -343,31 +420,57 @@ def main(argv=None):
         issues.append(
             f"Nominal mean brightness is {nominal_metrics['mean_brightness_ratio_to_ideal']:.1%} of ideal, below the diagnostic threshold."
         )
-    if nominal_metrics["cell_fov_target_coverage"] < 1:
+    # Coverage of the source brightness target. The ideal design itself leaves
+    # part of the eyebox below target (the target sits near the mean), so only
+    # the coating's change relative to ideal says anything about the coating.
+    coverage_change = (nominal_metrics["cell_fov_target_coverage"]
+                       - ideal_metrics["cell_fov_target_coverage"])
+    if coverage_change < -0.01:
         issues.append(
-            f"{1 - nominal_metrics['cell_fov_target_coverage']:.1%} of nominal cell/FOV samples fall below the source brightness target."
+            f"Coatings reduce brightness-target coverage from {ideal_metrics['cell_fov_target_coverage']:.1%} "
+            f"(ideal) to {nominal_metrics['cell_fov_target_coverage']:.1%} of cell/FOV samples."
         )
     if (
         nominal_metrics["maximum_delta_xy_from_ideal"] is not None
         and nominal_metrics["maximum_delta_xy_from_ideal"] > args.maximum_color_shift
     ):
-        issues.append("Nominal color shift from ideal exceeds the selected diagnostic limit.")
+        issues.append(
+            f"Nominal color shift from ideal: worst point Δxy "
+            f"{nominal_metrics['maximum_delta_xy_from_ideal']:.4f} exceeds the limit "
+            f"{args.maximum_color_shift:g} (p95 {nominal_metrics['p95_delta_xy_from_ideal']:.4f}, "
+            f"mean {nominal_metrics['mean_delta_xy_from_ideal']:.4f})."
+        )
     if (
         nominal_metrics["maximum_d65_delta_xy"] is not None
-        and nominal_metrics["maximum_d65_delta_xy"] > 0.01
+        and ideal_metrics["maximum_d65_delta_xy"] is not None
+        and nominal_metrics["maximum_d65_delta_xy"]
+        > ideal_metrics["maximum_d65_delta_xy"] + args.maximum_color_shift
     ):
+        # The panel's white itself is not D65, so only flag a coating that moves
+        # the white further from D65 than the ideal design already is.
         issues.append(
-            f"Nominal maximum D65 color distance is {nominal_metrics['maximum_d65_delta_xy']:.4f} (report threshold 0.01); ideal baseline is {ideal_metrics['maximum_d65_delta_xy']:.4f}. This distinguishes baseline white-point error from coating-induced color shift."
+            f"Coatings move the white further from D65: worst point "
+            f"{nominal_metrics['maximum_d65_delta_xy']:.4f} vs ideal baseline "
+            f"{ideal_metrics['maximum_d65_delta_xy']:.4f}."
         )
-    for detail, record in zip(mirror_details, records, strict=True):
+    beyond = [detail for detail, record in zip(mirror_details, records, strict=True)
+              if detail["aoi_min_deg"] < record["result"]["achieved_reflectance"]["angles_deg"][0]
+              or detail["aoi_max_deg"] > record["result"]["achieved_reflectance"]["angles_deg"][-1]]
+    if beyond:
+        issues.append(
+            f"Info: on {len(beyond)} mirror(s) the actual dispersive AOI "
+            f"({min(d['aoi_min_deg'] for d in beyond):.2f}–{max(d['aoi_max_deg'] for d in beyond):.2f}°) "
+            "extends past the saved coating angle grid; Atlas was re-evaluated on the wider range "
+            "(no extrapolation)."
+        )
+    for detail in mirror_details:
         index = detail["mirror"]
-        saved = record["result"]["achieved_reflectance"]["angles_deg"]
-        if detail["aoi_min_deg"] < saved[0] or detail["aoi_max_deg"] > saved[-1]:
-            issues.append(
-                f"M{index}: actual dispersive AOI extends beyond the saved coating angle grid; Atlas was reevaluated on expanded support."
-            )
         if detail["max_rs_error"] > tolerance["validation_max_rs_error"]:
-            issues.append(f"M{index}: nominal Rs error exceeds the saved coating criterion.")
+            issues.append(
+                f"M{index}: nominal Rs error {100 * detail['max_rs_error']:.2f}pp exceeds the "
+                f"saved coating criterion {100 * tolerance['validation_max_rs_error']:.1f}pp "
+                f"({spec_description})."
+            )
         if detail["index_draws_outside_support"] or detail["nominal_indices_outside_support"]:
             issues.append(
                 f"M{index}: recipe indices leave measured material support; Atlas clamps interpolation. Counts are reported; affected yield is conditional on that model."
@@ -381,7 +484,9 @@ def main(argv=None):
     configuration = {
         "samples": args.samples,
         "seed": args.seed,
-        "thickness_fraction": fraction,
+        "thickness_tolerance": limits_description,
+        "thickness_limits_nm": {f"mirror_{index}": limits.tolist()
+                                for index, limits in limits_by_mirror.items()},
         "thickness_distribution": "bounded uniform",
         "thickness_correlation": args.thickness_correlation,
         "index_distribution": "independent Gaussian per film",
@@ -419,9 +524,20 @@ def main(argv=None):
         return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
     def git_sha(directory):
-        return subprocess.check_output(
-            ["git", "-C", str(directory), "rev-parse", "HEAD"], text=True
-        ).strip()
+        """HEAD of a git checkout, or None (e.g. Atlas installed into site-packages)."""
+        try:
+            return subprocess.check_output(
+                ["git", "-C", str(directory), "rev-parse", "HEAD"], text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            return None
+
+    def atlas_version():
+        try:
+            return importlib.metadata.version("atlas")
+        except importlib.metadata.PackageNotFoundError:
+            return None
 
     summary = {
         "provenance": {
@@ -432,6 +548,7 @@ def main(argv=None):
             "source_git_sha": context.source["git_sha"],
             "analysis_git_sha": git_sha(PROJECT_ROOT),
             "atlas_git_sha": git_sha(Path(atlas.__file__).resolve().parents[1]),
+            "atlas_version": atlas_version(),
             "analysis_code_sha256": {
                 str(path.relative_to(PROJECT_ROOT)): sha(path)
                 for path in [
@@ -475,6 +592,7 @@ def main(argv=None):
         },
         "limitations": [
             "Sequential primary reflection routes only; ghost/multiple-reflection paths, scatter, roughness and coating phase shifts are not modeled.",
+            "Sun ghosts and the angular suppression at 10–36° / 60–75° are not evaluated here; see the coating design report (perceived ghost luminance and color per mirror). See-through (ambient) transmission and its color are not evaluated either.",
             "Geometry is restored from serialized source surfaces (six-significant-digit precision); source glass dispersion uses the local material catalog.",
             "The moving-window size was not stored in old source reports. It is explicit here; default 3 × 3 cells follows the optimizer convention.",
             "s/p channels are preserved separately for parallel mirrors; polarization-basis rotation across differing incidence planes is not modeled.",
