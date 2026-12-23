@@ -47,10 +47,16 @@ def test_serialized_atlas_and_legacy_material_names():
     from apollo14.materials import agc_m074, material_from_name
 
     for material in (air, agc_m074, Materials.moveon.MR10, Materials.moveon.TiO2,
-                     Materials.moveon.SiO2, Materials.pld.TiO2, Materials.pld.Al2O3):
+                     Materials.moveon.SiO2, Materials.pld.TiO2, Materials.pld.Al2O3,
+                     # Perseus glass and coating films (names are not attribute paths)
+                     Materials.schott.BASF2, Materials.optowide.Nb2O5,
+                     Materials.optowide.Al2O3, Materials.optowide.SiO2,
+                     Materials.balzers.Nb2O5, Materials.balzers.Al2O3, Materials.balzers.SiO2):
         assert material_from_name(material.name) is material
     assert material_from_name("air") is air
     assert material_from_name("agc_m074") is agc_m074
+    with pytest.raises(ValueError, match="Unknown Atlas catalog material"):
+        material_from_name("Not_A_Material")
 
 
 @pytest.mark.parametrize("parametrized", [False, True])
