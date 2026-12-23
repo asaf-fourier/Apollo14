@@ -524,12 +524,22 @@ def main(argv=None):
         return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
     def git_sha(directory):
-        """HEAD of a git checkout, or None (e.g. Atlas installed into site-packages)."""
-        try:
+        """HEAD of the git checkout rooted at ``directory``, else None.
+
+        ``directory`` must be the repository's top level: git searches parent
+        folders, so Atlas installed into ``.venv/site-packages`` would otherwise
+        report the enclosing Apollo14 repository's HEAD.
+        """
+        def git(*arguments):
             return subprocess.check_output(
-                ["git", "-C", str(directory), "rev-parse", "HEAD"], text=True,
+                ["git", "-C", str(directory), *arguments], text=True,
                 stderr=subprocess.DEVNULL,
             ).strip()
+
+        try:
+            if Path(git("rev-parse", "--show-toplevel")).resolve() != Path(directory).resolve():
+                return None
+            return git("rev-parse", "HEAD")
         except (subprocess.CalledProcessError, FileNotFoundError):
             return None
 
