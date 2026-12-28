@@ -273,6 +273,9 @@ def main(argv=None):
     grid_r = np.empty((args.samples + 1, count, len(wavelengths), len(angles), 2), dtype=np.float32)
     grid_t = np.empty_like(grid_r)
     mirror_details = []
+    # Per mirror, which tolerance draws meet the coating Rs spec. Draw k of
+    # every mirror forms simulated build k, so all-mirror yield is per build.
+    coating_pass_by_mirror = []
     draws = {}
     random_streams = np.random.SeedSequence(args.seed).spawn(count)
     for index, record in enumerate(records):
@@ -318,6 +321,7 @@ def main(argv=None):
         rs_error = np.abs(grid_r[:, index, ..., 0] - target[None, :, None])
         errors_full_band = np.max(rs_error, axis=(1, 2))
         errors = np.max(rs_error[:, spec_wavelengths][:, :, in_design_angles], axis=(1, 2))
+        coating_pass_by_mirror.append(errors[1:] <= tolerance["validation_max_rs_error"])
         mirror_details.append(
             {
                 "mirror": index,
@@ -328,9 +332,7 @@ def main(argv=None):
                 "max_rs_error_full_band": float(errors_full_band[0]),
                 "max_absorption": float(np.max(1 - grid_r[0, index] - grid_t[0, index])),
                 "reconstruction_error": model.reconstruction_error,
-                "tolerance_pass_fraction": float(
-                    np.mean(errors[1:] <= tolerance["validation_max_rs_error"])
-                )
+                "tolerance_pass_fraction": float(np.mean(coating_pass_by_mirror[-1]))
                 if args.samples
                 else None,
                 "index_draws_outside_support": outside,
@@ -599,6 +601,9 @@ def main(argv=None):
             "samples": args.samples,
             "percentiles": percentile_metrics,
             "system_pass_fraction": float(np.mean(system_pass)) if args.samples else None,
+            # Builds in which every mirror meets its coating Rs spec.
+            "all_mirrors_coating_pass_fraction": (
+                float(np.mean(np.all(coating_pass_by_mirror, axis=0))) if args.samples else None),
         },
         "limitations": [
             "Sequential primary reflection routes only; ghost/multiple-reflection paths, scatter, roughness and coating phase shifts are not modeled.",
