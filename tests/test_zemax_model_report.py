@@ -219,11 +219,21 @@ def test_model_report_writes_drawings_complete_tables_and_index_link(tmp_path):
     ]
     chassis = next(item for item in report["scene"]["objects"] if item["index"] == 1)
     assert chassis["points"][2] == pytest.approx([10.0, 20.0, 31.0])
+    assert chassis["material"] == "TESTGLASS"
+    for item in report["scene"]["objects"]:
+        original = next(obj for obj in _prescription()["objects"] if obj["index"] == item["index"])
+        assert item["material"] == original["material"]
 
     page = (report_directory / "index.html").read_text()
     assert f'data-apollo14-report-layout="{REPORT_LAYOUT_VERSION}"' in page
     assert "2D drawing" in page
     assert "3D drawing" in page
+    drawings = page.split('id="model-drawings"', 1)[1].split("</article>")
+    for drawing in drawings[:2]:
+        assert 'class="plot-materials"' in drawing
+        assert "TESTGLASS" in drawing
+        assert "ABSORB" in drawing
+        assert "Not assigned" in drawing
     assert "Numeric model data" in page
     assert "Identity and hierarchy" in page
     assert "Coordinate units" in page

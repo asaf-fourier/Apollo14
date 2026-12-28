@@ -86,6 +86,7 @@ PORTABLE_REPORT_MODULES = (
     "zemax_pupil_report.py",
     "zemax_aperture_report.py",
     "zemax_coating_report.py",
+    "zemax_coating_materials.py",
 )
 
 
@@ -1025,6 +1026,20 @@ def _readme_coating_report(prescription):
             f"export input that produced `{report['coating_file']}`; it is not a separate "
             "post-trace calculation. When a `STACK_M*` coating is assigned, OpticStudio "
             "uses its physical stack during the ray trace.",
+            "",
+            "The material section reads the coating file's `MATE` records and shows "
+            "refractive index n and extinction coefficient k versus wavelength. Each "
+            "distinct Zemax material has interactive wavelength inspection, its complete "
+            "RI sample table in nm, and a CSV download. Layer material names link to "
+            "these plots. The report works offline without Atlas or plotting packages.",
+            "",
+            "OpticStudio accepts at most 120 dispersion samples per coating material. "
+            "Larger source tables are reduced adaptively over their full wavelength range. "
+            "Export checks absolute interpolation errors against the complete source data "
+            "(n ≤ 0.00001; k ≤ 0.0000001) and stops if either bound is exceeded. "
+            "Each `MATE` block records its source/exported sample counts and measured errors. "
+            "The report displays the samples actually exported to Zemax; the original "
+            "material CSVs in Apollo14 remain unchanged.",
         ]
     )
 

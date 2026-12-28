@@ -76,6 +76,8 @@ def test_serialized_atlas_and_legacy_material_names():
         ("schott_n_basf2", "schott_BASF2"),
         ("schott_n_basf2", "Schott_N-BASF2"),
         ("balzers_nb2o5", "balzers_Nb2O5"),
+        ("optowide_al2o3", "Optowide_Al2O3"),
+        ("optowide_nb2o5", "Optowide_Nb2O5"),
     ],
 )
 def test_local_material_names_and_compatibility_imports_share_instances(
@@ -113,6 +115,10 @@ def test_local_material_tables_load_only_once_when_requested():
 
             assert "schott_n_basf2" in dir(core)
             assert "balzers_nb2o5" in dir(local)
+            assert "optowide_al2o3" in dir(core)
+            assert "optowide_al2o3" in dir(local)
+            assert "optowide_nb2o5" in dir(core)
+            assert "optowide_nb2o5" in dir(local)
             assert "CUSTOM_MATERIALS_BY_NAME" in dir(local)
             assert loaded == []
 
@@ -124,14 +130,24 @@ def test_local_material_tables_load_only_once_when_requested():
             assert glass is schott_n_basf2 is legacy_glass
             assert loaded == [glass.name]
 
-            # Explicit access to the old dictionary loads the remaining table.
+            # Explicit access to the old dictionary loads the remaining tables.
             catalog = local.CUSTOM_MATERIALS_BY_NAME
             assert catalog is local.CUSTOM_MATERIALS_BY_NAME
             assert catalog[glass.name] is glass
             assert catalog[local.balzers_nb2o5.name] is local.balzers_nb2o5
+            assert catalog[local.optowide_al2o3.name] is local.optowide_al2o3
+            assert catalog[local.optowide_nb2o5.name] is local.optowide_nb2o5
             assert core.balzers_nb2o5 is local.balzers_nb2o5
-            assert set(catalog) == {glass.name, local.balzers_nb2o5.name}
-            assert loaded == [glass.name, local.balzers_nb2o5.name]
+            assert core.optowide_al2o3 is local.optowide_al2o3
+            assert core.optowide_nb2o5 is local.optowide_nb2o5
+            assert set(catalog) == {
+                glass.name, local.balzers_nb2o5.name,
+                local.optowide_al2o3.name, local.optowide_nb2o5.name
+            }
+            assert loaded == [
+                glass.name, local.balzers_nb2o5.name,
+                local.optowide_al2o3.name, local.optowide_nb2o5.name
+            ]
         """)
     result = subprocess.run(
         [sys.executable, "-c", code],

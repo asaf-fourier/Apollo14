@@ -37,6 +37,51 @@ else:
     )
 
 
+def material_label(part):
+    """Display the saved material without guessing a medium for empty assignments."""
+    return str(part.get("material") or "Not assigned")
+
+
+def coating_label(part):
+    groups = {}
+    for face, coating in (part.get("face_coatings") or {}).items():
+        if coating:
+            groups.setdefault(str(coating), []).append(str(face))
+    return "; ".join(
+        f"{name} ({'face' if len(faces) == 1 else 'faces'} {', '.join(faces)})"
+        for name, faces in groups.items()
+    )
+
+
+def render_material_key(parts, include_coatings=False):
+    """Keep material names next to a plot, with wrapping for long catalog names."""
+    groups = {}
+    coatings = []
+    for label, part in parts:
+        groups.setdefault(material_label(part), []).append(label)
+        coating = coating_label(part)
+        if include_coatings and coating:
+            coatings.append(f"{label}: {coating}")
+    entries = "".join(
+        "<div><dt>{}</dt><dd>{}</dd></div>".format(
+            html.escape(", ".join(labels)), html.escape(material)
+        )
+        for material, labels in groups.items()
+    )
+    note = (
+        "<p><strong>Surface coatings:</strong> " + html.escape(" · ".join(coatings)) + "</p>"
+        if coatings
+        else ""
+    )
+    return (
+        '<div class="plot-materials"><strong>Materials</strong><dl>'
+        + entries
+        + "</dl>"
+        + note
+        + "</div>"
+    )
+
+
 def render_system_side_view_tab(geometry):
     if geometry is None:
         return "", ""
@@ -63,6 +108,7 @@ def render_system_side_view_tab(geometry):
         + _render_mirrors(geometry)
         + "</div></div>"
         + _render_chassis_angles(geometry)
+        + _render_mirror_tip_clearances(geometry)
         + _render_tables(geometry)
         + "</section>"
     )
@@ -75,7 +121,8 @@ def _render_system(geometry):
     chassis = geometry["chassis"]
     projector, pupil = geometry["projector"], geometry["pupil"]
     aperture = geometry["aperture"]
-    fitting = list(chassis["outline_zy_mm"])
+    box = geometry["mirror_tip_box"]
+    fitting = list(chassis["outline_zy_mm"]) + box["outline_zy_mm"]
     for part in [projector, pupil, *geometry["mirrors"]]:
         fitting.extend(part["segment_zy_mm"])
     if aperture:
@@ -84,6 +131,8 @@ def _render_system(geometry):
     parts = [_svg_open(prefix, width, height, "Dimensioned side view of the full optical system")]
     outline = [transform(point) for point in chassis["outline_zy_mm"]]
     parts.append(_polyline([*outline, outline[0]], "chassis-face"))
+    boundary = [transform(point) for point in box["outline_zy_mm"]]
+    parts.append(_polyline([*boundary, boundary[0]], "tip-boundary"))
     for mirror in geometry["mirrors"]:
         segment = [transform(point) for point in mirror["segment_zy_mm"]]
         parts.append(_line(*segment, "physical thick"))
@@ -117,6 +166,7 @@ def _render_system(geometry):
                     "Entry aperture",
                     f"Clear {_short(aperture['clear_width_mm'])} × {_short(aperture['clear_height_mm'])} mm",
                     f"Outer {_short(aperture['width_mm'])} × {_short(aperture['height_mm'])} mm",
+                    "Material: " + material_label(aperture),
                 ],
                 "aperture-label",
             )
@@ -198,6 +248,7 @@ def _render_system(geometry):
                 "Chassis length",
                 f"L = {_short(chassis['length_mm'])} mm",
                 f"Width (X) {_short(chassis['width_mm'])} mm",
+                "Material: " + material_label(chassis),
             ],
             (18.0, sum(point[1] for point in length_points) / 2.0),
         )
@@ -265,11 +316,20 @@ def _render_system(geometry):
         )
     )
     parts.append(_svg_close())
+    material_parts = [("Chassis", chassis)] + [
+        (mirror["label"], mirror) for mirror in geometry["mirrors"]
+    ]
+    if aperture:
+        material_parts.append(("Aperture", aperture))
+    material_parts.extend((("Projector emitting plane", projector), ("Pupil plane", pupil)))
     return _figure(
         "system-overview",
         "I · Entire system, world Y–Z",
-        "Equal scale on both axes; mirror planes and clear aperture are shown in their saved positions",
-        '<div class="system-svg-scroll">' + "".join(parts) + "</div>",
+        "Equal scale on both axes; the teal rectangle bounds all mirror tips in the chassis frame (dimensions in M)",
+        '<div class="system-svg-scroll">'
+        + "".join(parts)
+        + "</div>"
+        + render_material_key(material_parts),
     )
 
 
@@ -341,7 +401,16 @@ def _render_angles(geometry):
         "system-angle-detail",
         "J · Angles in terms of p",
         "Each arc names an angle between two labelled lines; the key gives its value and direction",
-        '<div class="system-detail-scroll">' + "".join(parts) + "</div>",
+        '<div class="system-detail-scroll">'
+        + "".join(parts)
+        + "</div>"
+        + render_material_key(
+            [
+                ("Chassis (S)", geometry["chassis"]),
+                ("Mirror M0 (M)", mirror),
+                ("Projector (P)", projector),
+            ]
+        ),
     )
 
 
@@ -465,7 +534,8 @@ def _render_chassis_angles(geometry):
         + local_plot
         + '</div><div class="system-detail-scroll">'
         + "".join(parts)
-        + "</div></div>",
+        + "</div></div>"
+        + render_material_key([("Chassis", chassis)], include_coatings=True),
     )
 
 
@@ -527,8 +597,443 @@ def _render_mirrors(geometry):
         "system-mirror-detail",
         "K · Mirror dimensions in side view",
         "Enlarged first pair at its actual world orientation; dimensions are measured in the part planes",
-        '<div class="system-detail-scroll">' + "".join(parts) + "</div>",
+        '<div class="system-detail-scroll">'
+        + "".join(parts)
+        + "</div>"
+        + render_material_key(
+            [(mirror["label"], mirror) for mirror in mirrors], include_coatings=True
+        ),
     )
+
+
+def _render_mirror_tip_clearances(geometry):
+    box, chassis = geometry["mirror_tip_box"], geometry["chassis"]
+    gaps = box["clearances_mm"]
+    key_rows = [
+        ("B_n", "Box thickness along n", _mm(box["normal_span_mm"])),
+        ("B_s", "Box length along s", _mm(box["length_mm"])),
+        ("B_x", "Box width along X", _mm(box["width_x_mm"])),
+    ]
+    for symbol, key, label in (
+        ("tW", "world_layer", "World-side layer"),
+        ("tE", "eye_layer", "Eye-side layer"),
+        ("dP", "projector_offset", "Projector-side offset to P"),
+        ("dF", "far_offset", "Far-side offset to F"),
+    ):
+        tip = box["limiting_tips"][key]
+        key_rows.append((symbol, label + (f" · {tip}" if tip else ""), _mm(gaps[key])))
+    inner = box["inner_length_mm"]
+    comparisons = [
+        ("Normal thickness n", chassis["thickness_mm"], box["normal_span_mm"], "t = tW + B_n + tE"),
+        ("Length s between P and F", inner, box["length_mm"], "L_in = dP + B_s + dF"),
+        ("Main-face length s", chassis["length_mm"], box["length_mm"], "L = L_in + |shear|"),
+        (
+            "Full outer extent s",
+            chassis["local_y_extent_mm"],
+            box["length_mm"],
+            "L_out = L + |shear|",
+        ),
+        ("Width X (out of page)", chassis["width_mm"], box["width_x_mm"], "W − B_x"),
+    ]
+    comparison_rows = [
+        (
+            label,
+            _mm(size),
+            _mm(box_size),
+            _mm(size - box_size) if size is not None else "—",
+            f"{100.0 * box_size / size:.1f}%" if size and size > 0.0 else "—",
+            relationship,
+        )
+        for label, size, box_size, relationship in comparisons
+    ]
+    tip_rows = [
+        (
+            tip["label"],
+            *(_mm(value) for value in tip["point_ns_mm"]),
+            *(
+                _mm(tip["clearances_mm"][key])
+                for key in ("world_layer", "eye_layer", "projector_offset", "far_offset")
+            ),
+        )
+        for tip in box["tips"]
+    ]
+    datum_note = (
+        "P is the projector-side reference and F is the far-side reference. Each is "
+        "perpendicular to the long chassis faces, through the inward-most end corner, "
+        "and spans the full thickness inside the chassis. Their separation L_in excludes "
+        "the slanted end wedges."
+        if box["end_datums"]
+        else "The end shear leaves no full-thickness rectangle inside the chassis. "
+        "Perpendicular internal end references P and F, and their offsets, are therefore unavailable."
+    )
+    figure = _figure(
+        "mirror-tip-detail",
+        "M · Mirror-tip boundary rectangle and chassis clearances",
+        "The teal rectangle touches the outermost mirror-plane tips; its sides follow the chassis at pantoscopic tilt p",
+        '<div class="mirror-tip-grid"><div class="system-detail-scroll">'
+        + _render_tip_box(geometry)
+        + render_material_key(
+            [("Chassis", chassis)] + [(mirror["label"], mirror) for mirror in geometry["mirrors"]]
+        )
+        + '</div><div class="mirror-tip-summary"><div class="system-detail-scroll">'
+        + _render_normal_layers(geometry)
+        + "</div>"
+        + render_material_key(
+            [("Chassis / normal layers", chassis), ("Mirror M0", geometry["mirrors"][0])],
+            include_coatings=True,
+        )
+        + _table(
+            "Box dimensions and minimum clearances",
+            ["Symbol", "Dimension / limiting tip", "mm"],
+            key_rows,
+        )
+        + f"<p>{datum_note}</p>"
+        + "<p>All distances are signed: a negative layer crosses a main face; a negative "
+        "end offset crosses its internal reference. A negative end offset alone does not "
+        "mean a mirror crosses the slanted end face.</p>" + "</div></div>",
+    )
+    return (
+        figure
+        + '<div class="system-side-tables">'
+        + _table(
+            "Chassis sizes relative to the mirror-tip box",
+            [
+                "Direction / extent",
+                "Chassis (mm)",
+                "Box (mm)",
+                "Chassis − box (mm)",
+                "Box / chassis",
+                "Relationship",
+            ],
+            comparison_rows,
+        )
+        + "<p>The boundary follows all mirror-plane tips, including offsets between mirrors. "
+        "The optical planes exclude the mirror-volume extrusion. X width includes each mirror’s "
+        "saved X position. Main-face length and full outer extent include the end shear differently; "
+        "the dimension chain dP + B_s + dF uses L_in only.</p>"
+        + _table(
+            "Distances from every mirror tip to chassis faces and end references",
+            [
+                "Tip",
+                "n (mm)",
+                "s (mm)",
+                "World tW (mm)",
+                "Eye tE (mm)",
+                "To P · dP (mm)",
+                "To F · dF (mm)",
+            ],
+            tip_rows,
+        )
+        + "<p>For each mirror, tip a has the lower s coordinate and tip b the higher s coordinate. "
+        "Layer distances are perpendicular to the long faces; end offsets run along s, "
+        "perpendicular to P and F. The plot key gives the minimum over all tips.</p></div>"
+    )
+
+
+def _render_tip_box(geometry):
+    width, height = 700.0, 860.0
+    prefix = "mirror-tip-box"
+    box, chassis = geometry["mirror_tip_box"], geometry["chassis"]
+    corners = chassis["drawing"]["cross_section_zy_mm"]
+    transform, _ = _fit_transform(corners + box["outline_ns_mm"], width, 800.0, 220.0, 80.0)
+    outline = [transform(point) for point in corners]
+    boundary = [transform(point) for point in box["outline_ns_mm"]]
+    left = min(point[0] for point in outline + boundary)
+    right = max(point[0] for point in outline + boundary)
+    parts = [
+        _svg_open(
+            prefix,
+            width,
+            height,
+            "Mirror-tip box, chassis layers and perpendicular internal end references",
+        )
+    ]
+    parts.append(_polyline([*outline, outline[0]], "chassis-face"))
+    parts.append(_polyline([*boundary, boundary[0]], "tip-boundary"))
+    for index in range(0, len(box["tips"]), 2):
+        tips = box["tips"][index : index + 2]
+        points = [transform(tip["point_ns_mm"]) for tip in tips]
+        parts.append(_line(*points, "physical"))
+        for tip in tips:
+            point = transform(tip["point_ns_mm"])
+            to_right = point[0] >= (boundary[0][0] + boundary[2][0]) / 2.0
+            x = right + 22.0 if to_right else left - 22.0
+            y = point[1] + 20.0 if tip["label"].endswith("a") else point[1] - 10.0
+            leader_x = x - 6.0 if to_right else x + 6.0
+            parts.append(
+                _polyline(
+                    [point, (leader_x, point[1]), (leader_x, y - 5.0)], "construction extension"
+                )
+            )
+            parts.append(_circle(point, 3.0, "tip-point"))
+            parts.append(
+                _text(x, y, [tip["label"]], "start" if to_right else "end", "mirror-label")
+            )
+
+    parts.append(
+        _offset_dimension(
+            prefix,
+            *outline[:2],
+            -190.0,
+            ["L", f"{_short(chassis['length_mm'])} mm"],
+            (max(18.0, left - 260.0), height / 2.0 - 70.0),
+        )
+    )
+    parts.append(
+        _offset_dimension(
+            prefix,
+            *boundary[:2],
+            left - boundary[0][0] - 90.0,
+            ["B_s", f"{_short(box['length_mm'])} mm"],
+            (left - 165.0, (boundary[0][1] + boundary[1][1]) / 2.0 + 35.0),
+        )
+    )
+    for key, symbol, edge, style in (
+        ("projector", "P", 2 if box["projector_end"] == "upper" else 3, "projector-datum"),
+        ("far", "F", 3 if box["projector_end"] == "upper" else 2, "far-datum"),
+    ):
+        if key not in box["end_datums"]:
+            continue
+        datum = [transform(point) for point in box["end_datums"][key]["segment_ns_mm"]]
+        parts.append(_line(*datum, style))
+        y = datum[0][1]
+        box_y = boundary[edge][1]
+        parts.append(
+            _text(left - 22.0, y - 9.0 if y < box_y else y + 26.0, [symbol], "end", "line-label")
+        )
+        # A right-angle marker identifies the perpendicular to either main face.
+        sign = 1.0 if y < box_y else -1.0
+        parts.append(
+            _polyline(
+                [
+                    (datum[0][0], y + sign * 9.0),
+                    (datum[0][0] + 9.0, y + sign * 9.0),
+                    (datum[0][0] + 9.0, y),
+                ],
+                style,
+            )
+        )
+        dim_x = right + 105.0
+        start, end = (dim_x, y), (dim_x, box_y)
+        parts.extend(_extension_lines(datum[1], start, boundary[edge], end))
+        if abs(y - box_y) >= 24.0:
+            parts.append(_dimension(prefix, start, end, [], 0.0, 0.0))
+        else:
+            # Short clearances use end ticks so overlapping arrowheads cannot hide the gap.
+            parts.append(_line(start, end, "dimension"))
+            parts.extend(_line((dim_x - 6.0, v), (dim_x + 6.0, v), "dimension") for v in (y, box_y))
+        parts.append(
+            _text(
+                dim_x + 18.0,
+                (y + box_y) / 2.0 - 10.0,
+                ["d" + symbol, _mm(box["clearances_mm"][key + "_offset"]) + " mm"],
+                "start",
+                "dimension-label",
+            )
+        )
+
+    parts.append(
+        _text(width / 2.0, 28.0, ["Chassis frame · true side lengths"], "middle", "line-label")
+    )
+    origin = (505.0, 780.0)
+    parts.append(_arrow(prefix, origin, (565.0, 780.0), "axis"))
+    parts.append(_arrow(prefix, origin, (505.0, 725.0), "axis"))
+    parts.append(_text(577.0, 785.0, ["+n"], "start", "plane-label"))
+    parts.append(_text(492.0, 719.0, ["+s"], "end", "plane-label"))
+    parts.append(
+        _text(
+            30.0,
+            815.0,
+            [
+                f"Rotate this frame by p = {_angle(geometry['pantoscopic_tilt_deg'])}° in world Y–Z.",
+                "s follows the long faces; n is their perpendicular. All dimensions in mm.",
+            ],
+            "start",
+            "plane-label",
+        )
+    )
+    parts.append(_svg_close())
+    return "".join(parts)
+
+
+def _render_normal_layers(geometry):
+    width = 700.0
+    prefix = "mirror-normal-layers"
+    box, chassis = geometry["mirror_tip_box"], geometry["chassis"]
+    corners = chassis["drawing"]["cross_section_zy_mm"]
+    n_low, n_high = corners[0][0], corners[2][0]
+    b_low, b_high = box["bounds_mm"]["n_min"], box["bounds_mm"]["n_max"]
+    low, high = min(n_low, b_low), max(n_high, b_high)
+    mirror = geometry["mirrors"][0]
+    tips = [tip for tip in box["tips"] if tip["mirror"] == mirror["label"]]
+    s_low, s_high = sorted(tip["point_ns_mm"][1] for tip in tips)
+    # Use one scale for n and s so the mirror keeps its saved angle to the chassis.
+    scale = min(560.0 / (high - low), 300.0 / max(s_high - s_low, 1.0e-9))
+    section_top = 180.0
+    section_bottom = section_top + max(160.0, (s_high - s_low) * scale + 60.0)
+
+    def x(value):
+        return width / 2.0 + (value - (low + high) / 2.0) * scale
+
+    eye_right = box["face_n_mm"]["eye"] == n_high
+    left_chassis, right_chassis = ("C_W", "C_E") if eye_right else ("C_E", "C_W")
+    left_box, right_box = ("B_W", "B_E") if eye_right else ("B_E", "B_W")
+    measurements = (
+        (
+            n_low,
+            b_low,
+            "tW" if eye_right else "tE",
+            box["clearances_mm"]["world_layer" if eye_right else "eye_layer"],
+            left_chassis + " ↔ " + left_box,
+        ),
+        (b_low, b_high, "B_n", box["normal_span_mm"], "B_W ↔ B_E"),
+        (
+            b_high,
+            n_high,
+            "tE" if eye_right else "tW",
+            box["clearances_mm"]["eye_layer" if eye_right else "world_layer"],
+            right_box + " ↔ " + right_chassis,
+        ),
+    )
+    # Separate rows keep zero, narrow and overlapping negative intervals legible.
+    stacked = any(
+        value < 0.0 or x(second) - x(first) < 110.0
+        for first, second, _symbol, value, _planes in measurements
+    )
+    dimension_y = section_bottom + 45.0
+    notes_y = dimension_y + (180.0 if stacked else 0.0) + 100.0
+    height = notes_y + 100.0
+    parts = [
+        _svg_open(
+            prefix,
+            width,
+            height,
+            "Enlarged normal section with chassis reference planes, mirror-tip boundary planes and a mirror",
+        )
+    ]
+    for first, second, style in ((n_low, n_high, "chassis-face"), (b_low, b_high, "tip-boundary")):
+        points = [
+            (x(first), section_top),
+            (x(first), section_bottom),
+            (x(second), section_bottom),
+            (x(second), section_top),
+        ]
+        parts.append(_polyline([*points, points[0]], style))
+    parts.append(
+        _text(width / 2.0, 28.0, ["Normal layers · enlarged section"], "middle", "line-label")
+    )
+    parts.extend(
+        _extension_lines(
+            (x(n_low), section_top), (x(n_low), 75.0), (x(n_high), section_top), (x(n_high), 75.0)
+        )
+    )
+    parts.append(
+        _dimension(
+            prefix,
+            (x(n_low), 75.0),
+            (x(n_high), 75.0),
+            [f"Chassis t = {_short(chassis['thickness_mm'])} mm · C_W ↔ C_E"],
+            width / 2.0,
+            58.0,
+        )
+    )
+    planes = sorted(
+        (
+            (n_low, left_chassis, "physical chassis"),
+            (n_high, right_chassis, "physical chassis"),
+            (b_low, left_box, "tip-boundary"),
+            (b_high, right_box, "tip-boundary"),
+        )
+    )
+    for index, (n, symbol, style) in enumerate(planes):
+        plane_x = x(n)
+        parts.append(
+            _line((plane_x, section_top - 15.0), (plane_x, section_bottom + 10.0), style).replace(
+                "<line ", f'<line id="{prefix}-{symbol}" ', 1
+            )
+        )
+        label_x = 80.0 + 180.0 * index
+        parts.append(
+            _polyline(
+                [(label_x, 133.0), (label_x, 145.0), (plane_x, section_top - 15.0)], "angle-leader"
+            )
+        )
+        parts.append(_text(label_x, 123.0, [symbol], "middle", "line-label"))
+
+    mirror_points = [
+        (
+            x(tip["point_ns_mm"][0]),
+            (section_top + section_bottom) / 2.0
+            - (tip["point_ns_mm"][1] - (s_low + s_high) / 2.0) * scale,
+        )
+        for tip in tips
+    ]
+    parts.append(_line(*mirror_points, "physical thick"))
+    for index, point in enumerate(mirror_points):
+        parts.append(_circle(point, 3.5, "tip-point"))
+        right_half = point[0] >= (x(b_low) + x(b_high)) / 2.0
+        parts.append(
+            _text(
+                point[0] + (-12.0 if right_half else 12.0),
+                point[1] + (20.0 if index == 0 else -10.0),
+                [tips[index]["label"]],
+                "end" if right_half else "start",
+                "line-label",
+            )
+        )
+
+    for row, (first, second, symbol, value, reference) in enumerate(measurements):
+        center = (x(first) + x(second)) / 2.0
+        y = dimension_y + (90.0 * row if stacked else 0.0)
+        start, end = (x(first), y), (x(second), y)
+        parts.extend(
+            _extension_lines((x(first), section_bottom), start, (x(second), section_bottom), end)
+        )
+        if abs(end[0] - start[0]) >= 24.0:
+            parts.append(_dimension(prefix, start, end, [], 0.0, 0.0))
+        else:
+            parts.append(_line(start, end, "dimension"))
+            parts.extend(_line((u, y - 6.0), (u, y + 6.0), "dimension") for u in (start[0], end[0]))
+        parts.append(
+            _text(
+                width / 2.0 if stacked else center,
+                y + 28.0,
+                [symbol, _mm(value) + " mm", reference],
+                "middle",
+                "dimension-label",
+            )
+        )
+    parts.append(
+        _text(
+            width / 2.0,
+            notes_y,
+            [
+                "C_W / C_E · world-side / eye-side chassis planes",
+                "B_W / B_E · planes through the outermost mirror tips",
+            ],
+            "middle",
+            "plane-label",
+        )
+    )
+    parts.append(
+        _text(
+            width / 2.0,
+            notes_y + 48.0,
+            [
+                f"{mirror['label']} mirror plane · α = {_angle(mirror['plane_to_chassis_deg'])}° to the chassis planes",
+                f"Chassis frame: p = {_angle(geometry['pantoscopic_tilt_deg'])}° removed; equal scale along n and s.",
+                "Local section cropped along s; layer dimensions use the full mirror-tip box.",
+            ],
+            "middle",
+            "plane-label",
+        )
+    )
+    parts.append(_svg_close())
+    return "".join(parts)
+
+
+def _mm(value):
+    return _short(value) if value is not None else "—"
 
 
 def _render_tables(geometry):
@@ -597,6 +1102,8 @@ def _render_tables(geometry):
     mirror_rows = [
         (
             item["label"] + " · " + item["name"],
+            material_label(item),
+            coating_label(item) or "Not assigned",
             _short(item["width_mm"]),
             _short(item["height_mm"]),
             _angle(item["plane_to_chassis_deg"]),
@@ -685,6 +1192,8 @@ def _render_tables(geometry):
             "All mirror planes",
             [
                 "Mirror",
+                "Body material",
+                "Surface coating",
                 "Width X (mm)",
                 "Height h (mm)",
                 "α from chassis (deg)",

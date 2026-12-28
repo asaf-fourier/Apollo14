@@ -11,10 +11,18 @@ import json
 
 if __package__:
     from .mirror_geometry_template import render_mirror_geometry_tab
-    from .system_side_view_template import render_system_side_view_tab
+    from .system_side_view_template import (
+        material_label,
+        render_material_key,
+        render_system_side_view_tab,
+    )
 else:
     from mirror_geometry_template import render_mirror_geometry_tab  # type: ignore[no-redef]
-    from system_side_view_template import render_system_side_view_tab  # type: ignore[no-redef]
+    from system_side_view_template import (  # type: ignore[no-redef]
+        material_label,
+        render_material_key,
+        render_system_side_view_tab,
+    )
 
 _CATEGORY_ORDER = (
     "chassis",
@@ -78,6 +86,7 @@ def render_model_description_html(
         "__POLYGON_COUNT__": str(polygon_count),
         "__SUMMARY_BADGES__": summary_badges,
         "__CATEGORY_CONTROLS__": category_controls,
+        "__SCENE_MATERIALS__": _render_scene_materials(report),
         "__MIRROR_TAB__": mirror_tab,
         "__MIRROR_PANEL__": mirror_panel,
         "__SYSTEM_SIDE_TAB__": side_tab,
@@ -92,6 +101,18 @@ def render_model_description_html(
     for marker, replacement in replacements.items():
         page = page.replace(marker, replacement)
     return page
+
+
+def _render_scene_materials(report):
+    groups = {}
+    for item in report["scene"]["objects"]:
+        key = (item["category"], material_label(item))
+        groups[key] = groups.get(key, 0) + 1
+    labels = report["category_labels"]
+    return render_material_key([
+        (f"{labels.get(category, category)} ({count})", {"material": material})
+        for (category, material), count in groups.items()
+    ])
 
 
 def _render_summary_badges(report):
@@ -511,6 +532,22 @@ canvas { display:block; width:100%; height:100%; touch-action:none; }
 .system-side-details { display:grid; gap:16px; min-width:0; }
 .chassis-angle-detail { margin-top:16px; }
 .chassis-angle-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
+.mirror-tip-detail { margin-top:16px; }
+.mirror-tip-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
+.mirror-tip-summary { min-width:0; }
+.mirror-tip-summary .subtable,.mirror-tip-summary p { margin:14px 18px; }
+.mirror-tip-summary p { color:var(--muted); font-size:.88rem; }
+.plot-materials { margin:12px 16px; padding:10px 12px; border-left:3px solid #4f7294;
+  background:#f8fafc; font-size:.82rem; line-height:1.5; overflow-wrap:anywhere; }
+.plot-materials dl { margin:4px 0 0; }
+.plot-materials dl>div { display:flex; flex-wrap:wrap; gap:2px 12px; }
+.plot-materials dt { color:var(--muted); }
+.plot-materials dd { margin:0; font-weight:600; }
+.plot-materials p,.mirror-tip-summary .plot-materials p { margin:7px 0 0; font-size:inherit; }
+.mg-tip-boundary { fill:#e4f6f1; fill-opacity:.65; stroke:#087f79; stroke-width:2; stroke-dasharray:9 4; }
+.mg-tip-point { fill:#a06400; stroke:#fff; stroke-width:1; }
+.mg-projector-datum { fill:none; stroke:#7254b3; stroke-width:2; stroke-dasharray:7 4; }
+.mg-far-datum { fill:none; stroke:#9b4c1b; stroke-width:2; stroke-dasharray:7 4; }
 .system-svg-scroll,.system-detail-scroll { overflow-x:auto; }
 .system-svg-scroll svg { min-width:680px; }
 .system-detail-scroll svg { min-width:560px; }
@@ -568,6 +605,7 @@ td.unit { width:3.7rem; color:var(--muted); white-space:nowrap; }
 @media(max-width:1000px) { .drawings { grid-template-columns:1fr; }
   .system-side-layout { grid-template-columns:minmax(0,1fr); }
   .chassis-angle-grid { grid-template-columns:minmax(0,1fr); }
+  .mirror-tip-grid { grid-template-columns:minmax(0,1fr); }
   .chassis-plot-grid { grid-template-columns:1fr; }
   .mirror-intro { flex-direction:column; } .mirror-plot-grid { grid-template-columns:1fr 1fr; }
   .mirror-figure.full-stack { grid-row:span 2; } .mirror-figure.angle-detail { grid-column:auto; }
@@ -608,7 +646,7 @@ td.unit { width:3.7rem; color:var(--muted); white-space:nowrap; }
     <section class="scene-options panel" aria-label="Drawing visibility">
       <div class="scene-controls"><strong>Show</strong>__CATEGORY_CONTROLS__
         <label class="check-control"><input id="show-directions" type="checkbox" checked> Projector directions</label>
-        <label class="check-control"><input id="show-labels" type="checkbox"> Object labels</label>
+        <label class="check-control"><input id="show-labels" type="checkbox"> Object / material labels</label>
       </div>
     </section>
     <section class="drawings" aria-label="Model drawings">
@@ -624,6 +662,7 @@ td.unit { width:3.7rem; color:var(--muted); white-space:nowrap; }
           </div>
         </div>
         <div class="canvas-wrap"><canvas id="view2d" aria-label="Orthographic model projection"></canvas></div>
+        __SCENE_MATERIALS__
         <p class="drawing-note">Drag to pan, use the mouse wheel to zoom, and double-click to reset. The equal-scale grid updates with the visible range; values are millimetres in the Zemax global frame.</p>
       </article>
       <article class="drawing-panel panel">
@@ -636,6 +675,7 @@ td.unit { width:3.7rem; color:var(--muted); white-space:nowrap; }
           </div>
         </div>
         <div class="canvas-wrap"><canvas id="view3d" aria-label="Interactive three-dimensional model view"></canvas></div>
+        __SCENE_MATERIALS__
         <p class="drawing-note">Choose Rotate or Pan, then drag. Shift-drag and middle/right drag pan directly. Use the mouse wheel to zoom and double-click to reset. Direction-arrow length is a display scale; its direction is the stored unit vector.</p>
       </article>
     </section>
@@ -883,7 +923,7 @@ function draw2d() {
     if (labelsToggle.checked) {
       let anchor=fit.screen(object.center);
       if (object.vectors.length && directionsToggle.checked) anchor=fit.screen(vectorEnd(object.vectors[0]));
-      drawLabel(context,anchor,`#${object.index} ${object.name}`,object.color);
+      drawLabel(context,anchor,`#${object.index} ${object.name} · ${object.material || "Not assigned"}`,object.color);
     }
   });
   if (dimensionsToggle.checked) drawDimensionLabels2d(context,fit,objects,projection,width,height);
@@ -914,7 +954,7 @@ function draw3d() {
       context.beginPath();context.moveTo(a[0],a[1]);context.lineTo(b[0],b[1]);context.stroke(); });
     if(directionsToggle.checked)object.vectors.forEach(vector=>drawArrow(context,fit.screen(vector.origin),fit.screen(vectorEnd(vector)),object.color));
     if(labelsToggle.checked){ let anchor=fit.screen(object.center); if(object.vectors.length&&directionsToggle.checked)anchor=fit.screen(vectorEnd(object.vectors[0]));
-      drawLabel(context,anchor,`#${object.index} ${object.name}`,object.color); }
+      drawLabel(context,anchor,`#${object.index} ${object.name} · ${object.material || "Not assigned"}`,object.color); }
   }); drawAxisTriad(context,projector,width,height);
 }
 function redraw(){ draw2d(); draw3d(); }

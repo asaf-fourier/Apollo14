@@ -52,9 +52,8 @@ def build_system_side_view(prescription, chassis_geometries):
         tilt = _vector3(item.get("tilt_deg", [0.0, 0.0, 0.0]), f"Object {item['index']} tilt_deg")
         if any(abs(value) > 1.0e-6 for value in tilt[1:]):
             raise ValueError("dimensioned system side views require rotations about world X only")
-        half_width, half_height = float(half_width), float(half_height)
-        if min(half_width, half_height) <= 0.0:
-            raise ValueError("system side-view components must have positive width and height")
+        half_width = _positive_size(half_width, f"Object {item['index']} half width")
+        half_height = _positive_size(half_height, f"Object {item['index']} half height")
         lean = _plane_angle(-float(tilt[0]))
         angle = math.radians(lean)
         position = _vector3(item["position"], f"Object {item['index']} position")
@@ -63,6 +62,8 @@ def build_system_side_view(prescription, chassis_geometries):
         return {
             "object_index": item["index"],
             "name": str(item.get("label") or item.get("comment", "")),
+            "material": item.get("material", ""),
+            "face_coatings": dict(item.get("face_coatings") or {}),
             "center_zy_mm": [z, y],
             "width_mm": 2.0 * half_width,
             "height_mm": 2.0 * half_height,
@@ -82,14 +83,16 @@ def build_system_side_view(prescription, chassis_geometries):
     mirror_parts = []
     for item in mirrors:
         data = item["data"]
-        if any(
-            abs(float(data.get(second, data[first])) - float(data[first])) > 1.0e-6
-            for first, second in (
-                ("x1_half_width", "x2_half_width"),
-                ("y1_half_width", "y2_half_width"),
-            )
+        for first, second in (
+            ("x1_half_width", "x2_half_width"),
+            ("y1_half_width", "y2_half_width"),
         ):
-            raise ValueError("dimensioned mirror side views require parallel rectangular faces")
+            first_size = _positive_size(data[first], f"Object {item['index']} {first}")
+            second_size = _positive_size(
+                data.get(second, first_size), f"Object {item['index']} {second}"
+            )
+            if abs(second_size - first_size) > 1.0e-6:
+                raise ValueError("dimensioned mirror side views require parallel rectangular faces")
         mirror_parts.append(component(item, data["x1_half_width"], data["y1_half_width"]))
     mirror_parts.sort(key=lambda item: item["chassis_coordinates_mm"]["s"], reverse=True)
     for number, item in enumerate(mirror_parts):
@@ -135,6 +138,8 @@ def build_system_side_view(prescription, chassis_geometries):
     chassis_part = dict(chassis)
     chassis_part.update(
         {
+            "material": chassis_object.get("material", ""),
+            "face_coatings": dict(chassis_object.get("face_coatings") or {}),
             "origin_zy_mm": [origin[2], origin[1]],
             "outline_zy_mm": outline,
             "length_segment_zy_mm": outline[:2],
@@ -195,7 +200,125 @@ def build_system_side_view(prescription, chassis_geometries):
         "mirrors": mirror_parts,
         "mirror_pitches": pitches,
         "pupil_gap": gap,
+        "mirror_tip_box": _mirror_tip_box(chassis_part, mirror_parts, projector, pupil),
     }
+
+
+def _mirror_tip_box(chassis, mirrors, projector, pupil):
+    """Bound every mirror-plane tip in the chassis frame, including signed gaps.
+
+    End datums are the inward-most perpendiculars spanning the full thickness.
+    They bound the largest rectangle inside the sheared chassis. The small
+    rectangular-volume extrusion is not part of a mirror's optical plane.
+    """
+    angle = math.radians(chassis["pantoscopic_tilt_deg"])
+    cosine, sine = math.cos(angle), math.sin(angle)
+    z0, y0 = chassis["origin_zy_mm"]
+
+    def local(point):
+        dz, dy = point[0] - z0, point[1] - y0
+        return [dz * cosine + dy * sine, dy * cosine - dz * sine]
+
+    def world(point):
+        n, s = point
+        return [z0 + n * cosine - s * sine, y0 + s * cosine + n * sine]
+
+    corners = chassis["drawing"]["cross_section_zy_mm"]
+    n_low, n_high = corners[0][0], corners[2][0]
+    s_low = max(corners[0][1], corners[3][1])
+    s_high = min(corners[1][1], corners[2][1])
+    eye_positive = pupil["chassis_coordinates_mm"]["n"] >= (n_low + n_high) / 2.0
+    projector_upper = projector["chassis_coordinates_mm"]["s"] >= (s_low + s_high) / 2.0
+    faces = {"eye": n_high if eye_positive else n_low, "world": n_low if eye_positive else n_high}
+    datums = {}
+    if s_high >= s_low:
+        for label, s in (
+            ("projector", s_high if projector_upper else s_low),
+            ("far", s_low if projector_upper else s_high),
+        ):
+            segment = [[n_low, s], [n_high, s]]
+            datums[label] = {
+                "s_mm": s,
+                "segment_ns_mm": segment,
+                "segment_zy_mm": [world(point) for point in segment],
+            }
+
+    tips = []
+    for mirror in mirrors:
+        endpoints = sorted(mirror["segment_zy_mm"], key=lambda point: local(point)[1])
+        for index, point in enumerate(endpoints):
+            suffix = ("a", "b")[index]
+            n, s = local(point)
+            low_gap, high_gap = n - n_low, n_high - n
+            low_offset, high_offset = s - s_low, s_high - s
+            tips.append(
+                {
+                    "label": mirror["label"] + suffix,
+                    "mirror": mirror["label"],
+                    "point_ns_mm": [n, s],
+                    "point_zy_mm": list(point),
+                    "clearances_mm": {
+                        "world_layer": low_gap if eye_positive else high_gap,
+                        "eye_layer": high_gap if eye_positive else low_gap,
+                        "projector_offset": (high_offset if projector_upper else low_offset)
+                        if datums
+                        else None,
+                        "far_offset": (low_offset if projector_upper else high_offset)
+                        if datums
+                        else None,
+                    },
+                }
+            )
+
+    bounds = {
+        "n_min": min(tip["point_ns_mm"][0] for tip in tips),
+        "n_max": max(tip["point_ns_mm"][0] for tip in tips),
+        "s_min": min(tip["point_ns_mm"][1] for tip in tips),
+        "s_max": max(tip["point_ns_mm"][1] for tip in tips),
+        "x_min": min(m["chassis_coordinates_mm"]["x"] - m["width_mm"] / 2.0 for m in mirrors),
+        "x_max": max(m["chassis_coordinates_mm"]["x"] + m["width_mm"] / 2.0 for m in mirrors),
+    }
+    outline = [
+        [bounds["n_min"], bounds["s_min"]],
+        [bounds["n_min"], bounds["s_max"]],
+        [bounds["n_max"], bounds["s_max"]],
+        [bounds["n_max"], bounds["s_min"]],
+    ]
+    clearances, limiting_tips = {}, {}
+    for key in tips[0]["clearances_mm"]:
+        if tips[0]["clearances_mm"][key] is None:
+            clearances[key], limiting_tips[key] = None, None
+        else:
+            nearest = min(tips, key=lambda tip: tip["clearances_mm"][key])
+            clearances[key] = nearest["clearances_mm"][key]
+            limiting_tips[key] = nearest["label"]
+    return {
+        "bounds_mm": bounds,
+        "outline_ns_mm": outline,
+        "outline_zy_mm": [world(point) for point in outline],
+        "normal_span_mm": bounds["n_max"] - bounds["n_min"],
+        "length_mm": bounds["s_max"] - bounds["s_min"],
+        "width_x_mm": bounds["x_max"] - bounds["x_min"],
+        "face_n_mm": faces,
+        "projector_end": "upper" if projector_upper else "lower",
+        "end_datums": datums,
+        "inner_length_mm": s_high - s_low if datums else None,
+        "clearances_mm": clearances,
+        "limiting_tips": limiting_tips,
+        "tips": tips,
+    }
+
+
+def _positive_size(value, label):
+    """Reject invalid scalar sizes before they can contaminate the report JSON."""
+    message = f"{label} must be a positive finite number"
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(message) from error
+    if isinstance(value, bool) or not math.isfinite(result) or result <= 0.0:
+        raise ValueError(message)
+    return result
 
 
 def _vector3(value, label):

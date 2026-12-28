@@ -18,12 +18,13 @@ rung isolates one assumption:
     The physical film stack, so OpticStudio runs its own thin-film calculation
     and resolves s and p separately.
 
-``atlas_table`` and ``atlas_stack`` are complementary rather than ranked:
-the table carries Atlas's full material dispersion but averages polarization
-(Atlas designs unpolarized, so ``Rs`` and ``Rp`` are written equal), while the
-stack resolves polarization but exports each film with the single index Atlas
-recorded at its reference wavelength, i.e. non-dispersive. Running both and
-comparing brackets the polarization/dispersion uncertainty.
+``atlas_table`` writes the saved scalar reflectance into both polarization
+columns. ``atlas_stack`` preserves each film's wavelength-dependent ``n(λ)``
+and ``k(λ)``, including the selected recipe for tunable films, and lets
+OpticStudio resolve s and p separately. Tables exceeding the 120-point MATE
+limit are reduced with checked interpolation-error bounds. Material data comes
+from the shared registry; the saved layer's reference-wavelength ``n`` and
+``k`` only label its entry.
 
 File syntax (OpticStudio coating file)::
 
@@ -49,9 +50,19 @@ for ``TABLE`` whatever the four intensities leave over. Wavelengths are in
 micrometres and both angles and wavelengths must ascend.
 """
 
+from collections.abc import Callable
 from typing import NamedTuple
 
+import atlas
+import jax
 import numpy as np
+from atlas.materials.material import (
+    ConstantTunableMaterial,
+    TabulatedMaterial,
+    TunableMaterial,
+)
+
+from apollo14.materials import material_from_name
 
 # Layer thicknesses are written as absolute physical thickness. The alternative
 # (is_absolute = 0) expresses thickness in waves at the coating reference
@@ -61,6 +72,13 @@ ABSOLUTE_THICKNESS = 1
 # Coating wavelengths are micrometres throughout a Zemax coating file, so film
 # thicknesses written as absolute values are micrometres too.
 NM_PER_UM = 1000.0
+
+# OpticStudio's "Limits on the Amount of Coating Data" specifies this per
+# material, independently of TABLE coating wavelength/angle samples:
+# https://ansyshelp.ansys.com/public/Views/Secured/Zemax/v252/en/OpticStudio_User_Guide/OpticStudio_Help/topics/Limits_on_the_Amount_of_Coating_Data.html
+MAX_MATE_POINTS = 120
+MATE_N_ERROR_TOLERANCE = 1e-5
+MATE_K_ERROR_TOLERANCE = 1e-7
 
 # Angles padded onto a measured R(λ, θ) table so every incidence angle a ray can
 # arrive at has a defined value. The padded rows repeat the nearest computed
@@ -196,45 +214,212 @@ def flat_table_coating(name: str, wavelengths_nm, reflectance) -> CoatingBlock:
                          pad_angles=False)
 
 
-def material_block(material_name: str, index_real: float, index_imaginary: float,
-                   wavelength_range_nm: tuple[float, float]) -> str:
-    """A ``MATE`` block holding one non-dispersive film material.
+def material_block(material_name: str, wavelengths_nm, index_real,
+                   index_imaginary) -> str:
+    """Write a bounded-error ``MATE`` table with at most 120 rows.
 
-    Two rows bracket the band with identical values rather than a single row, so
-    the material is well defined across the whole range whatever OpticStudio
-    does at a table's edge.
+    OpticStudio linearly interpolates both n and k between these rows, matching
+    Atlas's tabulated-material model. Keep short tables unchanged. For larger
+    tables, retain both endpoints and add the source knot with the largest
+    normalized interpolation error until the point budget is exhausted.
+
+    Validate the serialized table over the entire source wavelength range.
+    The difference between two piecewise-linear curves reaches its maximum at
+    a knot of either curve, so no dense-grid approximation is needed. Reject
+    curves that exceed the n or k tolerance instead of silently losing detail.
     """
-    minimum_nm, maximum_nm = wavelength_range_nm
-    return "\n".join([
+    wavelengths_nm = np.asarray(wavelengths_nm, dtype=float)
+    index_real = np.asarray(index_real, dtype=float)
+    index_imaginary = np.asarray(index_imaginary, dtype=float)
+    if (
+        wavelengths_nm.ndim != 1
+        or wavelengths_nm.size == 0
+        or index_real.shape != wavelengths_nm.shape
+        or index_imaginary.shape != wavelengths_nm.shape
+    ):
+        raise ValueError(
+            f"Coating material {material_name!r} requires matching nonempty "
+            "one-dimensional wavelength, n, and k tables."
+        )
+    if (
+        not np.all(np.isfinite(wavelengths_nm))
+        or not np.all(wavelengths_nm > 0)
+        or not np.all(np.diff(wavelengths_nm) > 0)
+    ):
+        raise ValueError(
+            f"Coating material {material_name!r} wavelengths must be finite, "
+            "positive, and strictly increasing."
+        )
+    if not np.all(np.isfinite(index_real)) or not np.all(np.isfinite(index_imaginary)):
+        raise ValueError(
+            f"Coating material {material_name!r} has non-finite n or k samples."
+        )
+
+    selected = _material_sample_indices(wavelengths_nm, index_real, index_imaginary)
+    rows = [
+        f"{wavelength / NM_PER_UM:.12g} {real:.12g} {imaginary:.12g}"
+        for wavelength, real, imaginary in zip(
+            wavelengths_nm[selected], index_real[selected], index_imaginary[selected],
+            strict=True,
+        )
+    ]
+    emitted = np.array([list(map(float, row.split())) for row in rows])
+    emitted_wavelengths_nm = emitted[:, 0] * NM_PER_UM
+    if not np.all(np.diff(emitted_wavelengths_nm) > 0):
+        raise ValueError(
+            f"Coating material {material_name!r} has wavelengths that coincide "
+            "at the coating file's numeric precision."
+        )
+    probes = np.union1d(wavelengths_nm, emitted_wavelengths_nm)
+    errors = [
+        float(np.max(np.abs(
+            np.interp(probes, emitted_wavelengths_nm, emitted[:, column])
+            - np.interp(probes, wavelengths_nm, source_values)
+        )))
+        for column, source_values in ((1, index_real), (2, index_imaginary))
+    ]
+    if errors[0] > MATE_N_ERROR_TOLERANCE or errors[1] > MATE_K_ERROR_TOLERANCE:
+        raise ValueError(
+            f"Coating material {material_name!r} exceeds the interpolation-error "
+            f"tolerance with the {MAX_MATE_POINTS}-point MATE limit: "
+            f"n error {errors[0]:.9g} (allowed {MATE_N_ERROR_TOLERANCE:g}), "
+            f"k error {errors[1]:.9g} (allowed {MATE_K_ERROR_TOLERANCE:g})."
+        )
+    lines = [
         f"MATE {material_name}",
-        f"{minimum_nm / NM_PER_UM:.6f} {index_real:.6f} {index_imaginary:.6f}",
-        f"{maximum_nm / NM_PER_UM:.6f} {index_real:.6f} {index_imaginary:.6f}",
-    ])
+        f"! Source samples: {wavelengths_nm.size}; exported samples: {len(rows)}.",
+        f"! Maximum absolute interpolation error: n={errors[0]:.9g}; k={errors[1]:.9g}.",
+        *rows,
+    ]
+    return "\n".join(lines)
+
+
+def _material_sample_indices(wavelengths_nm, index_real, index_imaginary):
+    """Select source knots using separate accuracy budgets for n and k."""
+    if wavelengths_nm.size <= MAX_MATE_POINTS:
+        return np.arange(wavelengths_nm.size)
+    selected = [0, wavelengths_nm.size - 1]
+    while len(selected) < MAX_MATE_POINTS:
+        errors = np.maximum(
+            np.abs(np.interp(
+                wavelengths_nm, wavelengths_nm[selected], index_real[selected]
+            ) - index_real) / MATE_N_ERROR_TOLERANCE,
+            np.abs(np.interp(
+                wavelengths_nm, wavelengths_nm[selected], index_imaginary[selected]
+            ) - index_imaginary) / MATE_K_ERROR_TOLERANCE,
+        )
+        worst_index = int(np.argmax(errors))
+        if errors[worst_index] == 0.0:
+            break
+        selected.append(worst_index)
+        selected.sort()
+    return np.array(selected)
+
+
+def _material_samples(material: atlas.Material, refractive_index,
+                      wavelength_range_nm) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Retain tabulated knots, evaluating tunable recipes on their source grid."""
+    if isinstance(material, TabulatedMaterial):
+        # The original Python samples avoid rounding the source CSV through
+        # JAX's default float32 arrays before writing the Zemax file.
+        return (
+            np.asarray(material._wl_m, dtype=float) * 1e9,
+            np.asarray(material._n, dtype=float),
+            np.asarray(material._k, dtype=float),
+        )
+
+    if not isinstance(material, (TunableMaterial, ConstantTunableMaterial)):
+        raise ValueError(
+            f"Coating material {material.name!r} has no supported source table "
+            f"({type(material).__name__})."
+        )
+    if refractive_index is None or not np.isfinite(float(refractive_index)):
+        raise ValueError(
+            f"Tunable coating material {material.name!r} requires its saved "
+            "refractive_index recipe parameter; reference n/k values are insufficient."
+        )
+
+    if isinstance(material, TunableMaterial):
+        wavelengths_m = np.asarray(material._sample_wl_m, dtype=float)
+    else:
+        # Only a material explicitly defined as wavelength-independent uses
+        # constant samples. Never infer that from a saved layer's scalar n/k.
+        wavelengths_m = np.unique(wavelength_range_nm) * 1e-9
+
+    indices = np.asarray(jax.vmap(
+        lambda wavelength: material.compute_nk(
+            wavelength, n_param=float(refractive_index)
+        )
+    )(wavelengths_m))
+    return wavelengths_m * 1e9, indices.real, indices.imag
 
 
 def stack_coating(name: str, layers, wavelength_range_nm,
-                  material_prefix: str = "A14") -> CoatingBlock:
-    """A physical film stack, letting OpticStudio run the thin-film maths.
+                  material_prefix: str = "A14", *,
+                  material_resolver: Callable[[str], atlas.Material] = material_from_name
+                  ) -> CoatingBlock:
+    """A physical film stack with wavelength-dependent material tables.
 
     ``layers`` are Atlas layer dicts (``material``, ``thickness_nm``, ``n``,
-    ``k``) ordered as Atlas designed them. Each distinct (material, n, k) triple
-    becomes its own ``MATE`` entry, because Atlas tunes the index of a film
-    within a material's allowed range — two ``PLD_TiO2`` layers in the same
-    stack can legitimately carry different indices and must not collide on one
-    catalog name.
+    ``k``, and ``refractive_index`` for tunable films) in design order. The
+    reference n/k values identify the catalog entry; optical constants come
+    from the resolved material. Custom callers may supply a resolver for
+    materials outside the shared registry.
+
+    Retain the full source wavelength range, reducing large tables to the MATE
+    point limit with checked errors. A material has the same definition in
+    every stack, even if their design bands differ. Reject missing data,
+    insufficient coverage, or excessive reduction error.
     """
+    wavelength_range_nm = np.asarray(wavelength_range_nm, dtype=float)
+    if (
+        wavelength_range_nm.shape != (2,)
+        or not np.all(np.isfinite(wavelength_range_nm))
+        or not np.all(wavelength_range_nm > 0)
+        or wavelength_range_nm[0] > wavelength_range_nm[1]
+    ):
+        raise ValueError(f"Coating {name!r} requires a valid wavelength range in nm.")
+
     material_definitions: dict[str, str] = {}
     layer_lines = [f"COAT {name}"]
 
     for layer_index, layer in enumerate(layers):
+        try:
+            material = material_resolver(layer["material"])
+        except (AttributeError, FileNotFoundError, ValueError) as error:
+            raise ValueError(
+                f"Coating {name!r}, layer {layer_index + 1}: cannot load the "
+                f"dispersion table for {layer['material']!r}. Register its data "
+                "in apollo14.coating_materials or supply a material_resolver."
+            ) from error
+        wavelengths_nm, real_samples, imaginary_samples = _material_samples(
+            material, layer.get("refractive_index"), wavelength_range_nm
+        )
         index_real = float(layer["n"])
         index_imaginary = float(layer["k"])
         thickness_nm = float(layer["thickness_nm"])
         material_name = _material_name(
             material_prefix, layer["material"], index_real, index_imaginary)
 
-        material_definitions[material_name] = material_block(
-            material_name, index_real, index_imaginary, wavelength_range_nm)
+        definition = material_block(
+            material_name, wavelengths_nm, real_samples, imaginary_samples
+        )
+        if wavelengths_nm.size > 1 and (
+            wavelength_range_nm[0] < wavelengths_nm[0] - 1e-6
+            or wavelength_range_nm[1] > wavelengths_nm[-1] + 1e-6
+        ):
+            raise ValueError(
+                f"Coating material {material.name!r} covers "
+                f"{wavelengths_nm[0]:g}-{wavelengths_nm[-1]:g} nm, "
+                f"but coating {name!r} requires "
+                f"{wavelength_range_nm[0]:g}-{wavelength_range_nm[1]:g} nm."
+            )
+        existing = material_definitions.get(material_name)
+        if existing is not None and existing != definition:
+            raise ValueError(
+                f"Two different definitions for coating material {material_name!r}."
+            )
+        material_definitions[material_name] = definition
         layer_lines.append(
             f"{material_name} {thickness_nm / NM_PER_UM:.8f} "
             f"{ABSOLUTE_THICKNESS}"
@@ -274,6 +459,15 @@ def format_coating_file(blocks, title: str) -> str:
     material_definitions: dict[str, str] = {}
     for block in blocks:
         for material_name, definition in block.material_definitions.items():
+            sample_count = sum(
+                bool(line.partition("!")[0].strip())
+                for line in definition.splitlines()
+            ) - 1  # Exclude the MATE header.
+            if sample_count > MAX_MATE_POINTS:
+                raise ValueError(
+                    f"Coating material {material_name!r} has {sample_count} "
+                    f"wavelength-index points; the MATE limit is {MAX_MATE_POINTS}."
+                )
             existing = material_definitions.get(material_name)
             if existing is not None and existing != definition:
                 raise ValueError(
@@ -284,6 +478,8 @@ def format_coating_file(blocks, title: str) -> str:
     lines = [f"! {title}",
              "! Generated by apollo14.export — do not edit by hand.",
              "! Wavelengths in micrometres; layer thicknesses absolute (µm).",
+             "! Film materials retain wavelength-dependent n(lambda), k(lambda).",
+             f"! MATE tables use at most {MAX_MATE_POINTS} points; interpolation errors are recorded below.",
              ""]
 
     if material_definitions:

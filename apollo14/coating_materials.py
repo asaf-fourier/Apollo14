@@ -47,6 +47,14 @@ _MATERIAL_DEFINITIONS = {
         name="balzers_Nb2O5",
         filename="balzers_nb2o5.csv",
     ),
+    "optowide_al2o3": _TabulatedMaterialDefinition(
+        name="Optowide_Al2O3",
+        filename="optowide_al2o3.csv",
+    ),
+    "optowide_nb2o5": _TabulatedMaterialDefinition(
+        name="Optowide_Nb2O5",
+        filename="optowide_nb2o5.csv",
+    ),
 }
 _DEFINITIONS_BY_NAME = {
     name: definition

@@ -1,10 +1,12 @@
 """Write a portable coating-stack report inside a Zemax result bundle.
 
 The report is intentionally separate from the detector analyses: it records
-the physical layer recipes that were exported to OpticStudio's coating file.
+the physical layer recipes and optical constants exported to OpticStudio.
 OpticStudio uses those recipes when a ``STACK_M*`` coating is assigned to a
 mirror face, while this page makes the exported materials and thicknesses easy
 to inspect beside the Zemax-derived position-space reports.
+Material plots, complete RI tables, and CSV downloads read the coating file's
+MATE records so they display the same wavelength samples used by OpticStudio.
 
 Only the Python standard library is used because this module is copied into
 each bundle and executed on the OpticStudio computer after the FOV sweep.
@@ -17,8 +19,22 @@ from pathlib import Path
 
 if __package__:  # Imported as part of Apollo14.
     from .html_plotting import REPORT_LAYOUT_VERSION
+    from .zemax_coating_materials import (
+        MATERIAL_STYLES,
+        material_plot_assets,
+        read_coating_materials,
+        render_materials_section,
+        write_material_csvs,
+    )
 else:  # Imported from the flat reporting directory in a generated bundle.
     from html_plotting import REPORT_LAYOUT_VERSION  # type: ignore[no-redef]
+    from zemax_coating_materials import (
+        MATERIAL_STYLES,
+        material_plot_assets,
+        read_coating_materials,
+        render_materials_section,
+        write_material_csvs,
+    )
 
 
 SCHEMA_VERSION = 1
@@ -92,12 +108,28 @@ def write_coating_report(specification, output_directory):
     report_directory.mkdir(parents=True, exist_ok=True)
     html_path = report_directory / "index.html"
     coating_href = (Path("..") / ".." / ".." / report["coating_file"]).as_posix()
-    html_path.write_text(_render_html(report, coating_href), encoding="utf-8")
+    materials, layer_links, material_problem = [], {}, None
+    if any(mirror["stack_coating_name"] is not None for mirror in report["mirrors"]):
+        try:
+            materials, layer_links = read_coating_materials(
+                output_directory.parent / report["coating_file"], report["mirrors"]
+            )
+        except FileNotFoundError:
+            material_problem = (
+                f"{report['coating_file']} was not found beside the bundle's prescription.json."
+            )
+        except (OSError, UnicodeError, ValueError) as error:
+            material_problem = str(error)
+    write_material_csvs(materials, report_directory)
+    html_path.write_text(
+        _render_html(report, coating_href, materials, layer_links, material_problem),
+        encoding="utf-8",
+    )
     return {
         "report_name": report["report_name"],
         "title": report["title"],
         "html": html_path.relative_to(output_directory).as_posix(),
-        "detail": f"Physical layer recipes from {report['coating_file']}",
+        "detail": f"Layer recipes and refractive-index data from {report['coating_file']}",
     }
 
 
@@ -171,9 +203,12 @@ def _normalize_layers(records):
     return normalized
 
 
-def _render_html(report, coating_href):
+def _render_html(report, coating_href, materials, layer_links, material_problem):
     title = html.escape(report["title"])
-    cards = "".join(_render_mirror_card(mirror) for mirror in report["mirrors"])
+    cards = "".join(
+        _render_mirror_card(mirror, layer_links.get(mirror["stack_coating_name"]))
+        for mirror in report["mirrors"]
+    )
     if not cards:
         cards = '<p class="empty">No mirror coating recipes were included in this export.</p>'
 
@@ -218,6 +253,7 @@ td.number {{ text-align:right; white-space:nowrap; }}
 .note {{ margin-top:22px; padding-top:14px; border-top:1px solid var(--border); font-size:.86rem; }}
 @media(max-width:600px) {{ header,main {{ padding:14px; }} .mirror {{ padding:13px; }}
   .facts {{ grid-template-columns:1fr; gap:3px; }} .facts dd {{ margin-bottom:7px; }} }}
+{MATERIAL_STYLES}
 </style>
 </head>
 <body>
@@ -227,21 +263,28 @@ td.number {{ text-align:right; white-space:nowrap; }}
   <p>For each Perseus mirror, this page links the coating assigned to its Zemax face
   with the physical film stack exported to the coating file. OpticStudio calculates
   a <code>STACK_M…</code> coating from that stack during its ray trace.</p>
-  <p class="links"><a href="{html.escape(coating_href, quote=True)}" target="_blank" rel="noopener">Open exported coating file</a></p>
+  <p class="links">
+    <a href="#coating-materials">Material RI tables and graphs</a>
+    <a href="#mirror-recipes">Mirror layer recipes</a>
+    <a href="{html.escape(coating_href, quote=True)}" target="_blank" rel="noopener">Open exported coating file</a>
+  </p>
 </header>
 <main>
-  <section class="mirrors">
+  {render_materials_section(materials, material_problem)}
+  <h2 class="mirrors-heading" id="mirror-recipes">Mirror layer recipes</h2>
+  <section class="mirrors" aria-label="Mirror layer recipes">
     {cards}
   </section>
   <p class="note">Layer thicknesses are displayed to 0.01 nm for readability. The linked
   coating file retains the precision emitted by the export.</p>
 </main>
+{material_plot_assets(materials)}
 </body>
 </html>
 """
 
 
-def _render_mirror_card(mirror):
+def _render_mirror_card(mirror, material_links=None):
     mirror_name = html.escape(mirror["name"])
     face_rows = _render_face_rows(mirror["face_coatings"])
     stack_name = mirror["stack_coating_name"]
@@ -253,7 +296,9 @@ def _render_mirror_card(mirror):
     else:
         escaped_stack_name = html.escape(stack_name)
         stack_detail = f"<code>{escaped_stack_name}</code>"
-        layer_content = _render_layer_table(mirror["layers"], escaped_stack_name)
+        layer_content = _render_layer_table(
+            mirror["layers"], escaped_stack_name, material_links
+        )
 
     return f"""
 <article class="mirror">
@@ -276,12 +321,18 @@ def _render_face_rows(face_coatings):
     )
 
 
-def _render_layer_table(layers, stack_name):
+def _render_layer_table(layers, stack_name, material_links=None):
+    def material_label(layer, index):
+        label = html.escape(layer["material"])
+        if material_links:
+            return f'<a href="#{material_links[index]}">{label}</a>'
+        return label
+
     rows = "".join(
         "<tr>"
         f'<td class="number">{layer_number}</td>'
         f'<td class="number">{_format_thickness_nm(layer["thickness_nm"])}</td>'
-        f"<td>{html.escape(layer['material'])}</td>"
+        f"<td>{material_label(layer, layer_number - 1)}</td>"
         "</tr>"
         for layer_number, layer in enumerate(layers, start=1)
     )

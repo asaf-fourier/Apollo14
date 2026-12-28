@@ -506,6 +506,7 @@ def _drawable_object(optical_object, by_index, polygon_geometry, category):
     return {
         "index": optical_object.get("index"),
         "name": _object_name(optical_object),
+        "material": optical_object.get("material", ""),
         "category": category,
         "color": _CATEGORY_COLORS.get(category, _CATEGORY_COLORS["other"]),
         "center": list(position),
