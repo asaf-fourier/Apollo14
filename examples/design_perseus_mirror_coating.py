@@ -68,17 +68,22 @@ Run::
 # ruff: noqa: I001
 import copy
 import json
+import multiprocessing
+import os
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 # Import atlas BEFORE jax so its XLA multi-core flag takes effect (see
 # atlas/__init__.py). apollo14 (which imports jax) is imported after.
 from atlas import (
     Layer, Material, Materials, MultiTarget, OpticalDesigner, Target, example_output_dir,
 )
+from atlas.core.merit import ParamLayout, compute_robust_merit, generate_perturbations
 from atlas.core.stack import Stack
 from atlas.core.tmm import _precompute_fixed_nk_data, compute_rt_polarized
 from atlas.optimizers.lbfgs import LBFGSOptimizer
@@ -125,14 +130,17 @@ NUM_ANGLES = 5                      # AOI samples across the swept range
 # Alternating high/low-index films (DBR-style contrast) in GLASS. These are
 # the optimized films; BONDING_FILM (if any) comes on top of them.
 # NUM_SEED_FILMS = 11                 # 11 films hold the display fit AND the suppression
-NUM_SEED_FILMS = 13
+# 17 (+ bonding film = 18 layers): 2026-12-28 study, 8 mirrors × 13–21 films ×
+# 7 seeds — lowest seen sun ghost on average (median 0.093% vs 0.116–0.131%);
+# per-mirror optima were within seed scatter, so one count for all mirrors.
+NUM_SEED_FILMS = 17
 THICKNESS_BOUNDS_NM = (15.0, 200.0)
 # Fixed-thickness film the design light meets first (layers[0]; deposited
 # last). Optowide contact-bonds the wafers (no glue) onto this SiO2. It is
 # not optimized, but the tolerance Monte Carlo perturbs it like every film.
 # Above SiO2's ~62° critical angle in BASF2 it is a thin frustrated-TIR
 # barrier: on mirror 3 it raised the 60–75° mean R from ~4% to ~6% and the
-# seen sun ghost by ~35–40% (2026-12-28 study; 13 + 1 beat 15 + 1).
+# seen sun ghost by ~35–40% (2026-12-28 study).
 # None → no bonding film.
 BONDING_FILM = dict(material_path="optowide.SiO2", thickness_nm=15.0)
 
@@ -433,6 +441,43 @@ RANDOM_SEED_LOW_NM = (15.0, 200.0)
 WARM_START_FROM_PREVIOUS = True
 WARM_START_HOPS = 16
 WARM_START_COMPARE_FRESH = False
+# ── Seed loop (independent per mirror; replaces multi-start and warm start) ──
+# With SEED_LOOP_COUNT > 1 every mirror is designed on its own by
+# SEED_LOOP_COUNT independent starts, run in parallel processes:
+#   start 0     — the best previous design of this mirror (PREVIOUS_DESIGN_JSON),
+#                 refined by WARM_START_HOPS final-weight hops; the standard
+#                 seed stack if that file has no design with this film layout;
+#   start 1…N−1 — the full fresh pipeline from random film thicknesses, with
+#                 hop seed BH_SEED + start.
+# Every start then gets the yield polish below, and the start with the lowest
+# yield-aware score wins. The 2026-12-28 seed study (8 mirrors × 7 seeds) found
+# ~31% of random starts fall into a high-reflector basin (seen ghost 5–15%)
+# and a ×1.5–2 spread among the rest, hence many starts.
+SEED_LOOP_COUNT = 40                 # ≤ 1 → the multi-start / warm-start flow above
+# coating_design.json-style file whose mirrors[].result.layers seed start 0.
+PREVIOUS_DESIGN_JSON = "examples/reports/coating_seed_study/2026-12-28_best_17_films.json"
+# Worker processes, one pinned core each (designs are single-core jobs; one
+# multi-threaded JAX process per core oversubscribes the CPU). None → all
+# cores but two. Each worker needs ~1.5–2 GB of RAM.
+SEED_LOOP_WORKERS = None
+
+# ── Yield polish (manufacturing yield inside the cost function) ─────────────
+# After the robust polish, L-BFGS-B minimizes
+#     score = robust merit + YIELD_WEIGHT · soft failure fraction,
+# where the soft failure fraction is the mean over YIELD_SAMPLES fixed Sobol
+# builds (uniform within the manufacturer's ± thickness limit, like the
+# Monte Carlo validation, but drawn with YIELD_RANDOM_SEED so the validation
+# stays an independent check) of sigmoid((max |Rs − target| − limit) /
+# YIELD_SOFTNESS), judged on the same display wavelengths and angles as the
+# tolerance validation. It is a smooth stand-in for 1 − yield.
+# YIELD_WEIGHT is in merit units: robust merits are ~4–6e-5, so 5e-5 makes
+# going from 0% to 100% yield worth about a whole merit.
+YIELD_POLISH = True
+YIELD_WEIGHT = 5e-5
+YIELD_SAMPLES = 128
+YIELD_SOFTNESS = 0.0025              # 0.25 pp of reflectance
+YIELD_POLISH_MAX_ITERATIONS = 100
+YIELD_RANDOM_SEED = 4242
 
 # ── Angular suppression (ghosts / see-through) ──────────────────────────────
 # Each mirror is a MultiTarget design:
@@ -1107,9 +1152,15 @@ def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
     result.start = "fresh" if initial_layers is None else "warm"
     result.seed = seed
     result.multi_start = None
+    result.seed_loop = None
+    result.yield_polish = None
+    return _attach_spectra(result)
+
+
+def _attach_spectra(result):
+    """Rebase tolerances and store the final Rs/Rp/Ts/Tp on the display grid."""
     # Ensure the exported recipe records the tolerance at its final thickness.
     _rebase_tolerances(result.layers)
-
     stack = Stack(layers=result.layers)
     reflectance, transmittance = compute_rt_polarized(
         stack,
@@ -1197,6 +1248,321 @@ def multi_start_design_mirror(mirror_index, target_wavelengths_nm, target_reflec
         starts=[{key: value for key, value in entry.items() if key != "layers"}
                 for entry in screened])
     return best_result
+
+
+# ── Yield polish ─────────────────────────────────────────────────────────────
+
+def _soft_failure_function(stack, param_layout, result, mirror_index, fixed_nk_data):
+    """Return params → (soft failure fraction, worst |Rs − target| per build).
+
+    Builds are YIELD_SAMPLES fixed Sobol draws, uniform within each layer's
+    ± thickness limit (as in :func:`validate_manufacturing_tolerance`), judged
+    on the display spec wavelengths at the design angles. Tunable indices are
+    held at their nominal values.
+    """
+    if YIELD_SAMPLES <= 0 or YIELD_SAMPLES & (YIELD_SAMPLES - 1):
+        raise ValueError("YIELD_SAMPLES must be a positive power of two")
+    base_thicknesses = np.asarray(stack.get_thickness_array())
+    thickness_limits_nm = np.array([COATING_MATERIALS.thickness_limit_nm(thickness)
+                                    for thickness in base_thicknesses])
+    unit_samples = qmc.Sobol(d=base_thicknesses.size, scramble=True,
+                             seed=YIELD_RANDOM_SEED + mirror_index).random_base2(
+        m=int(np.log2(YIELD_SAMPLES)))
+    thickness_errors = jnp.asarray((2.0 * unit_samples - 1.0) * thickness_limits_nm[None, :])
+    wavelengths = jnp.asarray(result.wavelengths_nm) * 1e-9
+    angles = jnp.deg2rad(jnp.asarray(result.angles_deg))
+    target = jnp.asarray(result.target_reflectance)[:, None]
+    spec_mask = jnp.asarray(_display_spec_mask(result.wavelengths_nm))[:, None]
+
+    def soft_failure(params):
+        thicknesses, tunable_indices = param_layout.unpack(params)
+
+        def worst_error(errors):
+            reflectance, _ = compute_rt_polarized(
+                stack, wavelengths, angles, thicknesses + errors, tunable_indices,
+                fixed_nk_data)
+            return jnp.max(jnp.where(spec_mask, jnp.abs(reflectance[..., 0] - target), 0.0))
+
+        worst_errors = jax.vmap(worst_error)(thickness_errors)
+        failure = jnp.mean(jax.nn.sigmoid((worst_errors - TOLERANCE_MAX_RS_ERROR) / YIELD_SOFTNESS))
+        return failure, worst_errors
+
+    return soft_failure
+
+
+def yield_polish(result, final_target, mirror_index):
+    """L-BFGS-B on robust merit + YIELD_WEIGHT · soft failure fraction.
+
+    The robust term is Atlas's robust merit with the same perturbation samples
+    as the robust polish, so ``score`` is comparable across starts of one
+    mirror. Returns a new result (the input one if the score did not improve)
+    with a ``yield_polish`` log.
+    """
+    stack = Stack(layers=result.layers)
+    param_layout = ParamLayout.from_stack(stack)
+    if param_layout.has_relative_tolerances:
+        raise NotImplementedError("yield polish supports absolute thickness tolerances only")
+    fixed_nk_data = _precompute_fixed_nk_data(stack)
+    # Atlas's optimize() draws its robust samples with its default seed (42).
+    perturbations = generate_perturbations(
+        param_layout.total_params, ROBUST_OPTIMIZATION_SAMPLES,
+        param_layout.get_tolerances_normalized())
+    soft_failure = _soft_failure_function(stack, param_layout, result, mirror_index,
+                                          fixed_nk_data)
+
+    def score(params):
+        robust_merit = compute_robust_merit(params, stack, final_target, param_layout,
+                                            perturbations, fixed_nk_data)
+        failure, worst_errors = soft_failure(params)
+        return robust_merit + YIELD_WEIGHT * failure, (robust_merit, failure, worst_errors)
+
+    score_and_gradient = jax.jit(jax.value_and_grad(score, has_aux=True))
+
+    def evaluate(params):
+        (value, (robust_merit, failure, worst_errors)), _ = score_and_gradient(jnp.asarray(params))
+        return dict(score=float(value), robust_merit=float(robust_merit),
+                    soft_failure=float(failure),
+                    sample_yield=float(np.mean(np.asarray(worst_errors) <= TOLERANCE_MAX_RS_ERROR)))
+
+    def objective(params):
+        (value, _), gradient = score_and_gradient(jnp.asarray(params))
+        return float(value), np.asarray(gradient, dtype=float)
+
+    start_params = np.asarray(param_layout.pack_initial(stack), dtype=float)
+    before = evaluate(start_params)
+    optimum = scipy.optimize.minimize(
+        objective, start_params, jac=True, method="L-BFGS-B",
+        bounds=param_layout.get_scipy_bounds(),
+        options=dict(maxiter=YIELD_POLISH_MAX_ITERATIONS))
+    after = evaluate(optimum.x)
+    log = dict(weight=YIELD_WEIGHT, samples=YIELD_SAMPLES, softness=YIELD_SOFTNESS,
+               random_seed=YIELD_RANDOM_SEED + mirror_index,
+               iterations=int(optimum.nit), stop=_stop_reason(optimum.message),
+               before=before, after=after, improved=after["score"] < before["score"])
+    if not log["improved"]:
+        result.yield_polish = {**log, "score": before["score"]}
+        return result
+
+    thicknesses, _ = param_layout.unpack(jnp.asarray(optimum.x))
+    layers = copy.deepcopy(list(result.layers))
+    for layer, thickness in zip(layers[1:-1], np.asarray(thicknesses)[1:-1], strict=True):
+        if layer.vary_thickness:
+            layer.thickness = float(thickness)
+    _rebase_tolerances(layers)
+    # A zero-iteration robust run yields Atlas's result object at these layers.
+    polished = OpticalDesigner(layers=layers, target=final_target).optimize(
+        method="lbfgs", max_iterations=0, robust=True,
+        num_samples=ROBUST_OPTIMIZATION_SAMPLES)
+    for name in ("start", "seed", "stages", "multi_start", "seed_loop", "basin_merit"):
+        setattr(polished, name, getattr(result, name, None))
+    polished.polish_merit = float(result.merit)
+    polished.selected_stage = "yield polish"
+    polished.yield_polish = {**log, "score": after["score"]}
+    return _attach_spectra(polished)
+
+
+# ── Seed loop (parallel, independent per mirror) ─────────────────────────────
+
+def _design_context():
+    """Saved system, AOI range, display sampling and seed stack (shared setup)."""
+    report_dir = REPORT_DIR or _latest_report_dir()
+    (mirrors, num_mirrors, curve_mode, size_wh_mm, mirror_normal,
+     source_optimizer) = load_report(report_dir)
+    glass_index = float(refractive_index(GLASS, REFERENCE_WAVELENGTH_NM * nm))
+    aoi_min, aoi_max, aoi_on_axis, fov_ray_angles = incidence_angle_range(
+        mirror_normal, num_mirrors, glass_index)
+    aoi_design = 0.5 * (aoi_min + aoi_max)
+    COATING_MATERIALS.validate()
+    # Tunable films are evaluated at their seed index (not Atlas's mid-range
+    # default), so the low-index QWOT seed matches the films actually seeded.
+    high_index = COATING_MATERIALS.seed_index_at(True, REFERENCE_WAVELENGTH_NM)
+    low_index = COATING_MATERIALS.seed_index_at(False, REFERENCE_WAVELENGTH_NM)
+    band = (float(mirrors[0][1].min()), float(mirrors[0][1].max()))
+    bands, _ = emission_bands(band)
+    return SimpleNamespace(
+        report_dir=report_dir, mirrors=mirrors, num_mirrors=num_mirrors,
+        curve_mode=curve_mode, size_wh_mm=size_wh_mm, mirror_normal=mirror_normal,
+        source_optimizer=source_optimizer, glass_index=glass_index,
+        aoi_min=aoi_min, aoi_max=aoi_max, aoi_range=(aoi_min, aoi_max),
+        aoi_on_axis=aoi_on_axis, fov_ray_angles=fov_ray_angles, aoi_design=aoi_design,
+        high_index=high_index, low_index=low_index,
+        seed_thickness_high=SEED_THICKNESS_HIGH_NM,
+        seed_thickness_low=_qwot_thickness_nm(
+            REFERENCE_WAVELENGTH_NM, low_index, glass_index, aoi_design),
+        band=band, bands=bands, sampling=display_sampling(band))
+
+
+def _previous_film_thicknesses(path) -> dict:
+    """Optimized film thicknesses per mirror from a saved design.
+
+    Only mirrors whose saved layers match the current film layout (bonding
+    film, NUM_SEED_FILMS alternating high/low films) are returned.
+    """
+    if path is None or not Path(path).is_file():
+        print(f"seed loop     : no previous design at {path}; start 0 uses the standard stack")
+        return {}
+    layout = [layer.material.name for layer in _seed_layers(
+        COATING_MATERIALS, SEED_THICKNESS_HIGH_NM, SEED_THICKNESS_HIGH_NM)[1:-1]]
+    bonding_offset = 0 if BONDING_FILM is None else 1
+    films = {}
+    for record in json.loads(Path(path).read_text())["mirrors"]:
+        layers = record["result"]["layers"]
+        if [layer["material"] for layer in layers] != layout:
+            print(f"seed loop     : mirror {record['index']} in {path} has another film "
+                  "layout; its start 0 uses the standard stack")
+            continue
+        films[record["index"]] = [layer["thickness_nm"] for layer in layers][bonding_offset:]
+    return films
+
+
+_SEED_LOOP_WORKER_STATE = {}
+
+
+def _config_snapshot() -> dict:
+    """Plain-value UPPER_CASE settings, so workers see runtime overrides too.
+
+    Spawned workers re-import this module, which would reset any setting a
+    driver script changed at runtime (e.g. NUM_SEED_FILMS in a sweep).
+    """
+    plain = (bool, int, float, str, tuple, list, dict, type(None))
+    return {name: value for name, value in globals().items()
+            if name.isupper() and isinstance(value, plain)}
+
+
+def _seed_loop_worker_init(core_queue, config):
+    """Apply the parent's settings, pin to one core, silence progress output."""
+    globals().update(config)
+    globals().update(LBFGS_PROGRESS=False, VERBOSE_OPTIMIZATION=False)
+    os.sched_setaffinity(0, {core_queue.get()})
+
+
+def _seed_loop_task(mirror_index, start_index) -> dict:
+    """One start of one mirror (runs in a worker process); returns its summary."""
+    if not _SEED_LOOP_WORKER_STATE:
+        _SEED_LOOP_WORKER_STATE["context"] = _design_context()
+        _SEED_LOOP_WORKER_STATE["previous"] = _previous_film_thicknesses(PREVIOUS_DESIGN_JSON)
+    context = _SEED_LOOP_WORKER_STATE["context"]
+    previous_films = _SEED_LOOP_WORKER_STATE["previous"].get(mirror_index)
+    _, wavelengths_nm, reflectance = context.mirrors[mirror_index]
+    common = (mirror_index, wavelengths_nm, reflectance, context.aoi_range, context.band,
+              context.sampling, GLASS, context.seed_thickness_high, context.seed_thickness_low)
+    start_time = time.perf_counter()
+    if start_index == 0 and previous_films is not None:
+        seed_stack = "previous best"
+        result = design_mirror(*common, initial_layers=_seed_layers(
+            COATING_MATERIALS, context.seed_thickness_high, context.seed_thickness_low,
+            film_thicknesses=previous_films), warm_label="previous best")
+    elif start_index == 0:
+        seed_stack = "standard"
+        result = design_mirror(*common)
+    else:
+        seed_stack = "random"
+        random_generator = np.random.default_rng(BH_SEED + 1000 * mirror_index + start_index)
+        result = design_mirror(*common, seed=BH_SEED + start_index,
+                               film_thicknesses=_random_film_thicknesses(random_generator))
+    if YIELD_POLISH:
+        final_target = build_mirror_target(wavelengths_nm, reflectance, context.aoi_range,
+                                           context.band, context.sampling, SUPPRESSION_WEIGHT)
+        result = yield_polish(result, final_target, mirror_index)
+    ghost = angular_report(result, context.aoi_range, context.bands)["metrics"]["perceived_ghost"]
+    bonding_offset = 0 if BONDING_FILM is None else 1
+    return dict(
+        mirror=mirror_index, start=start_index, seed_stack=seed_stack, seed=result.seed,
+        score=(result.yield_polish["score"] if result.yield_polish else float(result.merit)),
+        robust_merit=float(result.merit),
+        soft_yield=(1 - result.yield_polish["after" if result.yield_polish["improved"]
+                                             else "before"]["soft_failure"]
+                    if result.yield_polish else None),
+        spec_max_abs_error=_validation_metrics(result)["s_spec_max_abs_error"],
+        ghost_mean=ghost["mean"], ghost_delta_xy=ghost["delta_xy"],
+        film_thicknesses_nm=[float(layer.thickness)
+                             for layer in result.layers[1:-1]][bonding_offset:],
+        stages=result.stages, yield_polish=result.yield_polish,
+        seconds=round(time.perf_counter() - start_time, 1))
+
+
+def _rebuild_result(entry, context):
+    """Atlas result object for a seed-loop winner (layers from its film thicknesses)."""
+    _, wavelengths_nm, reflectance = context.mirrors[entry["mirror"]]
+    final_target = build_mirror_target(wavelengths_nm, reflectance, context.aoi_range,
+                                       context.band, context.sampling, SUPPRESSION_WEIGHT)
+    layers = _seed_layers(COATING_MATERIALS, context.seed_thickness_high,
+                          context.seed_thickness_low,
+                          film_thicknesses=entry["film_thicknesses_nm"])
+    result = OpticalDesigner(layers=layers, target=final_target).optimize(
+        method="lbfgs", max_iterations=0, robust=True, num_samples=ROBUST_OPTIMIZATION_SAMPLES)
+    result.start = f"seed loop (start {entry['start']}, {entry['seed_stack']})"
+    result.seed = entry["seed"]
+    result.stages = entry["stages"]
+    result.multi_start = None
+    result.yield_polish = entry["yield_polish"]
+    result.selected_stage = ("yield polish" if entry["yield_polish"]
+                             and entry["yield_polish"]["improved"] else "polish")
+    result.basin_merit = entry["stages"][-1]["merit"]
+    result.polish_merit = (entry["yield_polish"]["before"]["robust_merit"]
+                           if entry["yield_polish"] else float(result.merit))
+    return _attach_spectra(result)
+
+
+def seed_loop_design_mirrors(mirror_indices, context) -> dict:
+    """Run SEED_LOOP_COUNT independent starts per mirror in parallel; keep the best.
+
+    Returns {mirror index: winning result}; each result carries a ``seed_loop``
+    log of every start (score, robust merit, soft yield, ghost, time).
+    """
+    available_cores = sorted(os.sched_getaffinity(0))
+    tasks = [(mirror_index, start_index) for start_index in range(SEED_LOOP_COUNT)
+             for mirror_index in mirror_indices]
+    workers = min(len(tasks), SEED_LOOP_WORKERS or max(1, len(available_cores) - 2))
+    process_context = multiprocessing.get_context("spawn")
+    core_queue = process_context.Queue()
+    for core in available_cores[-workers:]:
+        core_queue.put(core)
+    print(f"seed loop     : {len(tasks)} starts ({SEED_LOOP_COUNT} × {len(mirror_indices)} "
+          f"mirrors) on {workers} single-core workers", flush=True)
+    # Single-threaded XLA in the workers: one pinned core each.
+    parent_xla_flags = os.environ.get("XLA_FLAGS")
+    os.environ["XLA_FLAGS"] = "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
+    entries = {mirror_index: [] for mirror_index in mirror_indices}
+    try:
+        with ProcessPoolExecutor(max_workers=workers, mp_context=process_context,
+                                 initializer=_seed_loop_worker_init,
+                                 initargs=(core_queue, _config_snapshot())) as pool:
+            futures = {pool.submit(_seed_loop_task, *task): task for task in tasks}
+            for finished, future in enumerate(as_completed(futures), 1):
+                entry = future.result()
+                entries[entry["mirror"]].append(entry)
+                best = min(entries[entry["mirror"]], key=lambda item: item["score"])
+                print(f"  [{finished}/{len(tasks)}] mirror {entry['mirror']} start "
+                      f"{entry['start']:>2} ({entry['seed_stack']}): score {entry['score']:.4e}  "
+                      f"robust {entry['robust_merit']:.4e}  soft yield "
+                      + ("—" if entry["soft_yield"] is None else f"{entry['soft_yield']:.1%}")
+                      + f"  ghost {100 * entry['ghost_mean']:.3f}%  "
+                      f"spec {100 * entry['spec_max_abs_error']:.2f}pp  [{entry['seconds']:.0f}s]"
+                      f"  (mirror best: start {best['start']}, {best['score']:.4e})", flush=True)
+    finally:
+        if parent_xla_flags is None:
+            os.environ.pop("XLA_FLAGS", None)
+        else:
+            os.environ["XLA_FLAGS"] = parent_xla_flags
+
+    results = {}
+    for mirror_index, mirror_entries in entries.items():
+        mirror_entries.sort(key=lambda item: item["start"])
+        winner = min(mirror_entries, key=lambda item: item["score"])
+        result = _rebuild_result(winner, context)
+        scores = np.array([item["score"] for item in mirror_entries])
+        result.seed_loop = dict(
+            count=SEED_LOOP_COUNT, previous_design=PREVIOUS_DESIGN_JSON,
+            winner=winner["start"],
+            score_min=float(scores.min()), score_median=float(np.median(scores)),
+            starts=[{key: value for key, value in item.items()
+                     if key not in ("stages", "film_thicknesses_nm")} for item in mirror_entries])
+        print(f"    mirror {mirror_index}: winner start {winner['start']} "
+              f"({winner['seed_stack']}), score {winner['score']:.4e} "
+              f"(median {np.median(scores):.4e})", flush=True)
+        results[mirror_index] = result
+    return results
 
 
 # ── Per-mirror angular report ────────────────────────────────────────────────
@@ -1786,6 +2152,8 @@ def _result_to_dict(result) -> dict:
         "start": result.start,
         "seed": result.seed,
         "multi_start": result.multi_start,
+        "seed_loop": getattr(result, "seed_loop", None),
+        "yield_polish": getattr(result, "yield_polish", None),
         "selected_stage": result.selected_stage,
         "basin_merit": result.basin_merit,
         "polish_merit": result.polish_merit,
@@ -1827,9 +2195,11 @@ def _result_to_dict(result) -> dict:
 # ── Run ──────────────────────────────────────────────────────────────────────
 
 def main():
-    report_dir = REPORT_DIR or _latest_report_dir()
-    (mirrors, num_mirrors, curve_mode, size_wh_mm, mirror_normal,
-     source_optimizer) = load_report(report_dir)
+    # Shared setup; the seed-loop workers build the same context themselves.
+    context = _design_context()
+    report_dir, mirrors, num_mirrors = context.report_dir, context.mirrors, context.num_mirrors
+    curve_mode, size_wh_mm = context.curve_mode, context.size_wh_mm
+    mirror_normal, source_optimizer = context.mirror_normal, context.source_optimizer
 
     indices = (list(range(num_mirrors)) if MIRROR_INDICES is None
                else MIRROR_INDICES)
@@ -1842,22 +2212,13 @@ def main():
 
     glass = GLASS
     # Geometry / spectrum shared by the whole stack (mirrors share one normal).
-    glass_index = float(refractive_index(glass, REFERENCE_WAVELENGTH_NM * nm))
-    aoi_min, aoi_max, aoi_on_axis, fov_ray_angles = incidence_angle_range(
-        mirror_normal, num_mirrors, glass_index)
-    aoi_design = 0.5 * (aoi_min + aoi_max)
-    COATING_MATERIALS.validate()
-    # Tunable films are evaluated at their seed index (not Atlas's mid-range
-    # default), so the low-index QWOT seed matches the films actually seeded.
-    high_index = COATING_MATERIALS.seed_index_at(True, REFERENCE_WAVELENGTH_NM)
-    low_index = COATING_MATERIALS.seed_index_at(False, REFERENCE_WAVELENGTH_NM)
-    seed_thickness_high = SEED_THICKNESS_HIGH_NM
-    seed_thickness_low = _qwot_thickness_nm(
-        REFERENCE_WAVELENGTH_NM, low_index, glass_index, aoi_design)
-
-    band = (float(mirrors[0][1].min()), float(mirrors[0][1].max()))
-    bands, _ = emission_bands(band)
-    sampling = display_sampling(band)
+    glass_index = context.glass_index
+    aoi_min, aoi_max, aoi_on_axis = context.aoi_min, context.aoi_max, context.aoi_on_axis
+    fov_ray_angles, aoi_design = context.fov_ray_angles, context.aoi_design
+    high_index, low_index = context.high_index, context.low_index
+    seed_thickness_high = context.seed_thickness_high
+    seed_thickness_low = context.seed_thickness_low
+    band, bands, sampling = context.band, context.bands, context.sampling
     num_display_wavelengths = len(sampling.get("wavelength_points", ())) or NUM_WAVELENGTHS
 
     print("── Perseus mirror stack → Atlas coatings ──")
@@ -1909,6 +2270,14 @@ def main():
              f"{SCREEN_RAMP_HOPS}/stage hops), best {MULTI_START_REFINE} refined "
              f"({REFINE_HOPS} hops + polish); hop seed {BH_SEED}+start"
              if MULTI_START_COUNT > 1 else f"off (hop seed {BH_SEED})"))
+    print("seed loop     : "
+          + (f"{SEED_LOOP_COUNT} independent starts per mirror (start 0 = previous best "
+             f"from {PREVIOUS_DESIGN_JSON}), lowest yield-aware score wins; replaces "
+             "multi-start and warm start" if SEED_LOOP_COUNT > 1 else "off"))
+    print("yield polish  : "
+          + (f"robust merit + {YIELD_WEIGHT:g} · soft failure fraction over {YIELD_SAMPLES} "
+             f"builds (sigmoid width {100 * YIELD_SOFTNESS:g} pp), L-BFGS-B "
+             f"≤{YIELD_POLISH_MAX_ITERATIONS} it" if YIELD_POLISH else "off"))
     print("warm start    : "
           + (f"from previous mirror, {WARM_START_HOPS} final-weight hops"
              + (" (+ fresh run, keep better)" if WARM_START_COMPARE_FRESH else "")
@@ -1924,6 +2293,8 @@ def main():
     mirror_records = []
     previous_layers, previous_index = None, None
     run_start = time.perf_counter()
+    seed_loop_results = (seed_loop_design_mirrors(indices, context)
+                         if SEED_LOOP_COUNT > 1 else None)
     for design_position, mirror_index in enumerate(indices):
         _, wavelengths_nm, reflectance = mirrors[mirror_index]
         print(f"[{design_position + 1}/{len(indices)}] mirror {mirror_index}: "
@@ -1931,10 +2302,13 @@ def main():
         print("    target R(λ): " + "  ".join(
             f"{int(wl)}nm={r:.3f}"
             for wl, r in _sample_curve_for_print(wavelengths_nm, reflectance)))
-        warm_layers = previous_layers if WARM_START_FROM_PREVIOUS else None
+        warm_layers = (previous_layers if WARM_START_FROM_PREVIOUS
+                       and seed_loop_results is None else None)
         if warm_layers is not None:
             print(f"    warm start from mirror {previous_index}'s design", flush=True)
-        if warm_layers is None and MULTI_START_COUNT > 1:
+        if seed_loop_results is not None:
+            result = seed_loop_results[mirror_index]
+        elif warm_layers is None and MULTI_START_COUNT > 1:
             result = multi_start_design_mirror(
                 mirror_index, wavelengths_nm, reflectance, (aoi_min, aoi_max),
                 band, sampling, glass, seed_thickness_high, seed_thickness_low)
@@ -1952,6 +2326,17 @@ def main():
                   f"{'fresh' if fresh_result.merit < result.merit else 'warm'}", flush=True)
             if fresh_result.merit < result.merit:
                 result = fresh_result
+        if seed_loop_results is None and YIELD_POLISH:
+            result = yield_polish(result, build_mirror_target(
+                wavelengths_nm, reflectance, (aoi_min, aoi_max), band, sampling,
+                SUPPRESSION_WEIGHT), mirror_index)
+        if result.yield_polish is not None:
+            before, after = result.yield_polish["before"], result.yield_polish["after"]
+            print(f"    yield polish: score {before['score']:.4e} → {after['score']:.4e}, "
+                  f"robust merit {before['robust_merit']:.4e} → {after['robust_merit']:.4e}, "
+                  f"soft yield {1 - before['soft_failure']:.1%} → {1 - after['soft_failure']:.1%}"
+                  + ("" if result.yield_polish["improved"] else " (no improvement, kept)"),
+                  flush=True)
         previous_layers, previous_index = result.layers, mirror_index
         result.angular = angular_report(result, (aoi_min, aoi_max), bands)
         first_stage, final_stage = result.stages[0], result.stages[-1]
@@ -2115,7 +2500,15 @@ def main():
                             "refine_hops": REFINE_HOPS,
                             "random_seed_high_nm": list(RANDOM_SEED_HIGH_NM),
                             "random_seed_low_nm": list(RANDOM_SEED_LOW_NM)},
-            "warm_start": {"from_previous": WARM_START_FROM_PREVIOUS,
+            "seed_loop": {"count": SEED_LOOP_COUNT,
+                          "previous_design": PREVIOUS_DESIGN_JSON,
+                          "selection": "lowest yield-aware score (robust merit + yield term)"},
+            "yield_polish": {"enabled": YIELD_POLISH, "weight": YIELD_WEIGHT,
+                             "samples": YIELD_SAMPLES, "softness": YIELD_SOFTNESS,
+                             "max_iterations": YIELD_POLISH_MAX_ITERATIONS,
+                             "random_seed": YIELD_RANDOM_SEED,
+                             "distribution": "uniform within the ± thickness limit (Sobol)"},
+            "warm_start": {"from_previous": WARM_START_FROM_PREVIOUS and SEED_LOOP_COUNT <= 1,
                            "hops": WARM_START_HOPS,
                            "compare_fresh": WARM_START_COMPARE_FRESH,
                            "order": indices},
