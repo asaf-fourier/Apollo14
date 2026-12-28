@@ -85,7 +85,8 @@ from atlas import (
 )
 from atlas.core.merit import ParamLayout, compute_robust_merit, generate_perturbations
 from atlas.core.stack import Stack
-from atlas.core.tmm import _precompute_fixed_nk_data, compute_rt_polarized
+from atlas.core.tmm import _precompute_fixed_nk_data, compute_rt_polarized, get_jit_merit
+from atlas.optimizers.basin_hopping import BasinHoppingOptimizer
 from atlas.optimizers.lbfgs import LBFGSOptimizer
 import jax
 import jax.numpy as jnp
@@ -461,21 +462,32 @@ PREVIOUS_DESIGN_JSON = "examples/reports/coating_seed_study/2026-12-28_best_17_f
 # cores but two. Each worker needs ~1.5–2 GB of RAM.
 SEED_LOOP_WORKERS = None
 
-# ── Yield polish (manufacturing yield inside the cost function) ─────────────
-# After the robust polish, L-BFGS-B minimizes
-#     score = robust merit + YIELD_WEIGHT · soft failure fraction,
-# where the soft failure fraction is the mean over YIELD_SAMPLES fixed Sobol
-# builds (uniform within the manufacturer's ± thickness limit, like the
-# Monte Carlo validation, but drawn with YIELD_RANDOM_SEED so the validation
-# stays an independent check) of sigmoid((max |Rs − target| − limit) /
-# YIELD_SOFTNESS), judged on the same display wavelengths and angles as the
-# tolerance validation. It is a smooth stand-in for 1 − yield.
-# YIELD_WEIGHT is in merit units: robust merits are ~4–6e-5, so 5e-5 makes
-# going from 0% to 100% yield worth about a whole merit.
+# ── Yield term (manufacturing yield inside the cost function) ───────────────
+# Yield itself (fraction of builds with max |Rs − target| ≤ the spec limit) is
+# a step function with no useful gradient, so the merit carries a continuous
+# stand-in: the expected spec violation,
+#     yield term = mean over simulated builds of  w·softplus((e_k − limit) / w),
+# e_k = a build's worst |Rs − target| on the display spec wavelengths and
+# angles, w = YIELD_HINGE_WIDTH. Failing builds add their excess (gradient
+# never vanishes, even when every build fails); passing builds add ~0. Builds
+# are uniform within the manufacturer's ± thickness limit (Sobol, seed
+# YIELD_RANDOM_SEED + mirror, independent of the validation Monte Carlo).
+#   YIELD_IN_SEARCH — the final-weight basin-hopping stage (and the warm-start
+#                     stage) minimizes nominal merit + YIELD_WEIGHT · term with
+#                     YIELD_SEARCH_SAMPLES builds; earlier stages stay nominal,
+#                     since the display is not fitted yet there;
+#   YIELD_POLISH    — after the robust polish, L-BFGS-B on robust merit +
+#                     YIELD_WEIGHT · term with YIELD_SAMPLES builds.
+# That polish objective ("score") also picks the seed-loop winner (it is
+# computed even when YIELD_POLISH is off). The term is in reflectance units
+# (0.008 = builds miss the spec by 0.8 pp on average): with merits ~4–6e-5,
+# YIELD_WEIGHT = 5e-3 makes 0.8 pp of expected excess worth about one merit.
+YIELD_IN_SEARCH = True
 YIELD_POLISH = True
-YIELD_WEIGHT = 5e-5
+YIELD_WEIGHT = 5e-3
+YIELD_HINGE_WIDTH = 0.0015           # 0.15 pp: rounds the hinge at the limit
+YIELD_SEARCH_SAMPLES = 32
 YIELD_SAMPLES = 128
-YIELD_SOFTNESS = 0.0025              # 0.25 pp of reflectance
 YIELD_POLISH_MAX_ITERATIONS = 100
 YIELD_RANDOM_SEED = 4242
 
@@ -1094,18 +1106,24 @@ def design_mirror(mirror_index, target_wavelengths_nm, target_reflectance,
                   f"{suppression_weight:g}, {hops} hops (step {stepsize:g}) × "
                   f"L-BFGS-B ≤{BH_LOCAL_MAXITER} it, ftol {BH_LOCAL_TOL:g}",
                   flush=True)
-        with (_report_basin_local_searches(reporter) if LBFGS_PROGRESS
-              else nullcontext()):
-            result_bh = designer.optimize(
-                method="basin_hopping", max_iterations=hops,
-                robust=ROBUST_BASIN_HOPPING, num_samples=ROBUST_OPTIMIZATION_SAMPLES,
-                stepsize=stepsize, temperature=BH_TEMPERATURE,
-                local_maxiter=BH_LOCAL_MAXITER, local_tol=BH_LOCAL_TOL,
-                seed=seed, callback=hop_progress)
+        if YIELD_IN_SEARCH and suppression_weight == SUPPRESSION_WEIGHT:
+            # Final-weight stage: the yield term joins the merit (see YIELD_IN_SEARCH).
+            result_bh = _yield_aware_basin_hopping(
+                designer, target, mirror_index, hops, stepsize, seed, hop_progress)
+        else:
+            with (_report_basin_local_searches(reporter) if LBFGS_PROGRESS
+                  else nullcontext()):
+                result_bh = designer.optimize(
+                    method="basin_hopping", max_iterations=hops,
+                    robust=ROBUST_BASIN_HOPPING, num_samples=ROBUST_OPTIMIZATION_SAMPLES,
+                    stepsize=stepsize, temperature=BH_TEMPERATURE,
+                    local_maxiter=BH_LOCAL_MAXITER, local_tol=BH_LOCAL_TOL,
+                    seed=seed, callback=hop_progress)
         regions = {region.name: region for region in result_bh.regions}
         stage_log.append(dict(
             stage=label, suppression_weight=suppression_weight, hops=hops,
             stepsize=stepsize,
+            yield_term=bool(YIELD_IN_SEARCH and suppression_weight == SUPPRESSION_WEIGHT),
             merit=float(result_bh.merit),
             worst_violation={name: float(region.worst_violation)
                              for name, region in regions.items()}))
@@ -1250,31 +1268,36 @@ def multi_start_design_mirror(mirror_index, target_wavelengths_nm, target_reflec
     return best_result
 
 
-# ── Yield polish ─────────────────────────────────────────────────────────────
+# ── Yield term (manufacturing yield inside the cost function) ───────────────
 
-def _soft_failure_function(stack, param_layout, result, mirror_index, fixed_nk_data):
-    """Return params → (soft failure fraction, worst |Rs − target| per build).
+def _yield_term_function(stack, param_layout, display_target, mirror_index, fixed_nk_data,
+                         num_samples):
+    """Return params → (yield term, worst |Rs − target| per simulated build).
 
-    Builds are YIELD_SAMPLES fixed Sobol draws, uniform within each layer's
-    ± thickness limit (as in :func:`validate_manufacturing_tolerance`), judged
-    on the display spec wavelengths at the design angles. Tunable indices are
-    held at their nominal values.
+    Builds are ``num_samples`` fixed Sobol draws, uniform within each film's
+    ± thickness limit (as in :func:`validate_manufacturing_tolerance`, but with
+    YIELD_RANDOM_SEED, so the validation stays an independent check). Each
+    build is judged like the display spec: worst |Rs − target| over the
+    display target's wavelengths that the spec covers, at its angles. The
+    term is the mean softplus hinge of the excess over the spec limit — the
+    expected spec violation, in reflectance units: a failing build adds its
+    excess (so the gradient never vanishes), a passing one adds ~0.
     """
-    if YIELD_SAMPLES <= 0 or YIELD_SAMPLES & (YIELD_SAMPLES - 1):
-        raise ValueError("YIELD_SAMPLES must be a positive power of two")
-    base_thicknesses = np.asarray(stack.get_thickness_array())
+    if num_samples <= 0 or num_samples & (num_samples - 1):
+        raise ValueError("yield sample counts must be positive powers of two")
+    base_thicknesses = np.asarray(stack.get_thickness_array())      # films only
     thickness_limits_nm = np.array([COATING_MATERIALS.thickness_limit_nm(thickness)
                                     for thickness in base_thicknesses])
     unit_samples = qmc.Sobol(d=base_thicknesses.size, scramble=True,
                              seed=YIELD_RANDOM_SEED + mirror_index).random_base2(
-        m=int(np.log2(YIELD_SAMPLES)))
+        m=int(np.log2(num_samples)))
     thickness_errors = jnp.asarray((2.0 * unit_samples - 1.0) * thickness_limits_nm[None, :])
-    wavelengths = jnp.asarray(result.wavelengths_nm) * 1e-9
-    angles = jnp.deg2rad(jnp.asarray(result.angles_deg))
-    target = jnp.asarray(result.target_reflectance)[:, None]
-    spec_mask = jnp.asarray(_display_spec_mask(result.wavelengths_nm))[:, None]
+    wavelengths = jnp.asarray(display_target.get_wavelength_array())   # m
+    angles = jnp.asarray(display_target.get_angle_array())             # rad
+    target = jnp.asarray(display_target.get_target_reflectance())[:, None]
+    spec_mask = jnp.asarray(_display_spec_mask(np.asarray(wavelengths) * 1e9))[:, None]
 
-    def soft_failure(params):
+    def yield_term(params):
         thicknesses, tunable_indices = param_layout.unpack(params)
 
         def worst_error(errors):
@@ -1284,45 +1307,91 @@ def _soft_failure_function(stack, param_layout, result, mirror_index, fixed_nk_d
             return jnp.max(jnp.where(spec_mask, jnp.abs(reflectance[..., 0] - target), 0.0))
 
         worst_errors = jax.vmap(worst_error)(thickness_errors)
-        failure = jnp.mean(jax.nn.sigmoid((worst_errors - TOLERANCE_MAX_RS_ERROR) / YIELD_SOFTNESS))
-        return failure, worst_errors
+        excess = YIELD_HINGE_WIDTH * jax.nn.softplus(
+            (worst_errors - TOLERANCE_MAX_RS_ERROR) / YIELD_HINGE_WIDTH)
+        return jnp.mean(excess), worst_errors
 
-    return soft_failure
+    return yield_term
+
+
+def _yield_aware_basin_hopping(designer, target, mirror_index, hops, stepsize, seed,
+                               callback):
+    """Basin hopping on nominal merit + YIELD_WEIGHT · yield term (search samples)."""
+    stack = designer.stack
+    param_layout = ParamLayout.from_stack(stack)
+    fixed_nk_data = _precompute_fixed_nk_data(stack)
+    nominal_merit = get_jit_merit(stack, target, param_layout, fixed_nk_data)
+    yield_term = _yield_term_function(stack, param_layout, target.regions[0], mirror_index,
+                                      fixed_nk_data, YIELD_SEARCH_SAMPLES)
+    objective = jax.jit(lambda params: nominal_merit(params)
+                        + YIELD_WEIGHT * yield_term(params)[0])
+    optimizer = BasinHoppingOptimizer(
+        n_iterations=hops, temperature=BH_TEMPERATURE, stepsize=stepsize,
+        local_optimizer=LBFGSOptimizer(maxiter=BH_LOCAL_MAXITER, tol=BH_LOCAL_TOL),
+        seed=seed, callback=callback)
+    found = optimizer.optimize(objective, param_layout.pack_initial(stack),
+                               param_layout.get_scipy_bounds())
+    return designer._build_result(stack, found.params, param_layout, found.merit,
+                                  found.history)
+
+
+def _result_at_layers(layers, target):
+    """Atlas result object exactly at ``layers`` (robust merit, regions, spectra).
+
+    ``optimize(max_iterations=0)`` is not a pure evaluation: L-BFGS-B still
+    takes a step (≈0.1 nm on 2026-12-28), so the result is built directly.
+    """
+    designer = OpticalDesigner(layers=layers, target=target)
+    stack = designer.stack
+    param_layout = ParamLayout.from_stack(stack)
+    params = param_layout.pack_initial(stack)
+    fixed_nk_data = _precompute_fixed_nk_data(stack)
+    # Same perturbations as Atlas's robust polish (its default seed, 42).
+    perturbations = generate_perturbations(
+        param_layout.total_params, ROBUST_OPTIMIZATION_SAMPLES,
+        param_layout.get_tolerances_normalized())
+    robust_merit = float(compute_robust_merit(params, stack, target, param_layout,
+                                              perturbations, fixed_nk_data))
+    return designer._build_result(stack, params, param_layout, robust_merit, [])
 
 
 def yield_polish(result, final_target, mirror_index):
-    """L-BFGS-B on robust merit + YIELD_WEIGHT · soft failure fraction.
+    """L-BFGS-B on robust merit + YIELD_WEIGHT · yield term (YIELD_SAMPLES builds).
 
-    The robust term is Atlas's robust merit with the same perturbation samples
-    as the robust polish, so ``score`` is comparable across starts of one
-    mirror. Returns a new result (the input one if the score did not improve)
-    with a ``yield_polish`` log.
+    The robust term is Atlas's robust merit with the robust polish's own
+    perturbation samples, and the builds are fixed per mirror, so ``score``
+    is comparable across starts of one mirror. Returns a new result (the
+    input one if the score did not improve) with a ``yield_polish`` log.
     """
     stack = Stack(layers=result.layers)
     param_layout = ParamLayout.from_stack(stack)
     if param_layout.has_relative_tolerances:
-        raise NotImplementedError("yield polish supports absolute thickness tolerances only")
+        raise NotImplementedError("the yield term supports absolute thickness tolerances only")
     fixed_nk_data = _precompute_fixed_nk_data(stack)
     # Atlas's optimize() draws its robust samples with its default seed (42).
     perturbations = generate_perturbations(
         param_layout.total_params, ROBUST_OPTIMIZATION_SAMPLES,
         param_layout.get_tolerances_normalized())
-    soft_failure = _soft_failure_function(stack, param_layout, result, mirror_index,
-                                          fixed_nk_data)
+    yield_term = _yield_term_function(stack, param_layout, final_target.regions[0],
+                                      mirror_index, fixed_nk_data, YIELD_SAMPLES)
 
     def score(params):
         robust_merit = compute_robust_merit(params, stack, final_target, param_layout,
                                             perturbations, fixed_nk_data)
-        failure, worst_errors = soft_failure(params)
-        return robust_merit + YIELD_WEIGHT * failure, (robust_merit, failure, worst_errors)
+        expected_excess, worst_errors = yield_term(params)
+        return (robust_merit + YIELD_WEIGHT * expected_excess,
+                (robust_merit, expected_excess, worst_errors))
 
     score_and_gradient = jax.jit(jax.value_and_grad(score, has_aux=True))
 
     def evaluate(params):
-        (value, (robust_merit, failure, worst_errors)), _ = score_and_gradient(jnp.asarray(params))
+        (value, (robust_merit, expected_excess, worst_errors)), _ = score_and_gradient(
+            jnp.asarray(params))
+        worst_errors = np.asarray(worst_errors)
         return dict(score=float(value), robust_merit=float(robust_merit),
-                    soft_failure=float(failure),
-                    sample_yield=float(np.mean(np.asarray(worst_errors) <= TOLERANCE_MAX_RS_ERROR)))
+                    expected_excess=float(expected_excess),
+                    sample_yield=float(np.mean(worst_errors <= TOLERANCE_MAX_RS_ERROR)),
+                    worst_error_median=float(np.median(worst_errors)))
 
     def objective(params):
         (value, _), gradient = score_and_gradient(jnp.asarray(params))
@@ -1330,14 +1399,16 @@ def yield_polish(result, final_target, mirror_index):
 
     start_params = np.asarray(param_layout.pack_initial(stack), dtype=float)
     before = evaluate(start_params)
-    optimum = scipy.optimize.minimize(
-        objective, start_params, jac=True, method="L-BFGS-B",
-        bounds=param_layout.get_scipy_bounds(),
-        options=dict(maxiter=YIELD_POLISH_MAX_ITERATIONS))
-    after = evaluate(optimum.x)
-    log = dict(weight=YIELD_WEIGHT, samples=YIELD_SAMPLES, softness=YIELD_SOFTNESS,
-               random_seed=YIELD_RANDOM_SEED + mirror_index,
-               iterations=int(optimum.nit), stop=_stop_reason(optimum.message),
+    if YIELD_POLISH:
+        optimum = scipy.optimize.minimize(
+            objective, start_params, jac=True, method="L-BFGS-B",
+            bounds=param_layout.get_scipy_bounds(),
+            options=dict(maxiter=YIELD_POLISH_MAX_ITERATIONS))
+        after, iterations, stop = evaluate(optimum.x), int(optimum.nit), _stop_reason(optimum.message)
+    else:
+        optimum, after, iterations, stop = None, before, 0, "scored only (YIELD_POLISH off)"
+    log = dict(weight=YIELD_WEIGHT, samples=YIELD_SAMPLES, hinge_width=YIELD_HINGE_WIDTH,
+               random_seed=YIELD_RANDOM_SEED + mirror_index, iterations=iterations, stop=stop,
                before=before, after=after, improved=after["score"] < before["score"])
     if not log["improved"]:
         result.yield_polish = {**log, "score": before["score"]}
@@ -1345,14 +1416,11 @@ def yield_polish(result, final_target, mirror_index):
 
     thicknesses, _ = param_layout.unpack(jnp.asarray(optimum.x))
     layers = copy.deepcopy(list(result.layers))
-    for layer, thickness in zip(layers[1:-1], np.asarray(thicknesses)[1:-1], strict=True):
+    for layer, thickness in zip(layers[1:-1], np.asarray(thicknesses), strict=True):
         if layer.vary_thickness:
             layer.thickness = float(thickness)
     _rebase_tolerances(layers)
-    # A zero-iteration robust run yields Atlas's result object at these layers.
-    polished = OpticalDesigner(layers=layers, target=final_target).optimize(
-        method="lbfgs", max_iterations=0, robust=True,
-        num_samples=ROBUST_OPTIMIZATION_SAMPLES)
+    polished = _result_at_layers(layers, final_target)
     for name in ("start", "seed", "stages", "multi_start", "seed_loop", "basin_merit"):
         setattr(polished, name, getattr(result, name, None))
     polished.polish_merit = float(result.merit)
@@ -1460,19 +1528,20 @@ def _seed_loop_task(mirror_index, start_index) -> dict:
         random_generator = np.random.default_rng(BH_SEED + 1000 * mirror_index + start_index)
         result = design_mirror(*common, seed=BH_SEED + start_index,
                                film_thicknesses=_random_film_thicknesses(random_generator))
-    if YIELD_POLISH:
-        final_target = build_mirror_target(wavelengths_nm, reflectance, context.aoi_range,
-                                           context.band, context.sampling, SUPPRESSION_WEIGHT)
-        result = yield_polish(result, final_target, mirror_index)
+    # Scores the start (and polishes it if YIELD_POLISH).
+    final_target = build_mirror_target(wavelengths_nm, reflectance, context.aoi_range,
+                                       context.band, context.sampling, SUPPRESSION_WEIGHT)
+    result = yield_polish(result, final_target, mirror_index)
     ghost = angular_report(result, context.aoi_range, context.bands)["metrics"]["perceived_ghost"]
     bonding_offset = 0 if BONDING_FILM is None else 1
     return dict(
         mirror=mirror_index, start=start_index, seed_stack=seed_stack, seed=result.seed,
-        score=(result.yield_polish["score"] if result.yield_polish else float(result.merit)),
+        score=result.yield_polish["score"],
         robust_merit=float(result.merit),
-        soft_yield=(1 - result.yield_polish["after" if result.yield_polish["improved"]
-                                             else "before"]["soft_failure"]
-                    if result.yield_polish else None),
+        expected_excess=result.yield_polish["after" if result.yield_polish["improved"]
+                                            else "before"]["expected_excess"],
+        sample_yield=result.yield_polish["after" if result.yield_polish["improved"]
+                                         else "before"]["sample_yield"],
         spec_max_abs_error=_validation_metrics(result)["s_spec_max_abs_error"],
         ghost_mean=ghost["mean"], ghost_delta_xy=ghost["delta_xy"],
         film_thicknesses_nm=[float(layer.thickness)
@@ -1489,8 +1558,7 @@ def _rebuild_result(entry, context):
     layers = _seed_layers(COATING_MATERIALS, context.seed_thickness_high,
                           context.seed_thickness_low,
                           film_thicknesses=entry["film_thicknesses_nm"])
-    result = OpticalDesigner(layers=layers, target=final_target).optimize(
-        method="lbfgs", max_iterations=0, robust=True, num_samples=ROBUST_OPTIMIZATION_SAMPLES)
+    result = _result_at_layers(layers, final_target)
     result.start = f"seed loop (start {entry['start']}, {entry['seed_stack']})"
     result.seed = entry["seed"]
     result.stages = entry["stages"]
@@ -1535,8 +1603,8 @@ def seed_loop_design_mirrors(mirror_indices, context) -> dict:
                 best = min(entries[entry["mirror"]], key=lambda item: item["score"])
                 print(f"  [{finished}/{len(tasks)}] mirror {entry['mirror']} start "
                       f"{entry['start']:>2} ({entry['seed_stack']}): score {entry['score']:.4e}  "
-                      f"robust {entry['robust_merit']:.4e}  soft yield "
-                      + ("—" if entry["soft_yield"] is None else f"{entry['soft_yield']:.1%}")
+                      f"robust {entry['robust_merit']:.4e}  excess {100 * entry['expected_excess']:.2f}pp  "
+                      f"sample yield {entry['sample_yield']:.1%}"
                       + f"  ghost {100 * entry['ghost_mean']:.3f}%  "
                       f"spec {100 * entry['spec_max_abs_error']:.2f}pp  [{entry['seconds']:.0f}s]"
                       f"  (mirror best: start {best['start']}, {best['score']:.4e})", flush=True)
@@ -2275,9 +2343,11 @@ def main():
              f"from {PREVIOUS_DESIGN_JSON}), lowest yield-aware score wins; replaces "
              "multi-start and warm start" if SEED_LOOP_COUNT > 1 else "off"))
     print("yield polish  : "
-          + (f"robust merit + {YIELD_WEIGHT:g} · soft failure fraction over {YIELD_SAMPLES} "
-             f"builds (sigmoid width {100 * YIELD_SOFTNESS:g} pp), L-BFGS-B "
-             f"≤{YIELD_POLISH_MAX_ITERATIONS} it" if YIELD_POLISH else "off"))
+          + (f"robust merit + {YIELD_WEIGHT:g} · expected spec excess over {YIELD_SAMPLES} "
+             f"builds (softplus hinge {100 * YIELD_HINGE_WIDTH:g} pp), L-BFGS-B "
+             f"≤{YIELD_POLISH_MAX_ITERATIONS} it" if YIELD_POLISH else "off (score only)")
+          + (f"; in the final search stage with {YIELD_SEARCH_SAMPLES} builds"
+             if YIELD_IN_SEARCH else ""))
     print("warm start    : "
           + (f"from previous mirror, {WARM_START_HOPS} final-weight hops"
              + (" (+ fresh run, keep better)" if WARM_START_COMPARE_FRESH else "")
@@ -2326,15 +2396,17 @@ def main():
                   f"{'fresh' if fresh_result.merit < result.merit else 'warm'}", flush=True)
             if fresh_result.merit < result.merit:
                 result = fresh_result
-        if seed_loop_results is None and YIELD_POLISH:
+        if seed_loop_results is None:
             result = yield_polish(result, build_mirror_target(
                 wavelengths_nm, reflectance, (aoi_min, aoi_max), band, sampling,
                 SUPPRESSION_WEIGHT), mirror_index)
-        if result.yield_polish is not None:
+        if result.yield_polish is not None and result.yield_polish["iterations"]:
             before, after = result.yield_polish["before"], result.yield_polish["after"]
             print(f"    yield polish: score {before['score']:.4e} → {after['score']:.4e}, "
                   f"robust merit {before['robust_merit']:.4e} → {after['robust_merit']:.4e}, "
-                  f"soft yield {1 - before['soft_failure']:.1%} → {1 - after['soft_failure']:.1%}"
+                  f"expected excess {100 * before['expected_excess']:.2f} → "
+                  f"{100 * after['expected_excess']:.2f} pp, sample yield "
+                  f"{before['sample_yield']:.1%} → {after['sample_yield']:.1%}"
                   + ("" if result.yield_polish["improved"] else " (no improvement, kept)"),
                   flush=True)
         previous_layers, previous_index = result.layers, mirror_index
@@ -2504,7 +2576,10 @@ def main():
                           "previous_design": PREVIOUS_DESIGN_JSON,
                           "selection": "lowest yield-aware score (robust merit + yield term)"},
             "yield_polish": {"enabled": YIELD_POLISH, "weight": YIELD_WEIGHT,
-                             "samples": YIELD_SAMPLES, "softness": YIELD_SOFTNESS,
+                             "in_search": YIELD_IN_SEARCH,
+                             "search_samples": YIELD_SEARCH_SAMPLES,
+                             "samples": YIELD_SAMPLES, "hinge_width": YIELD_HINGE_WIDTH,
+                             "term": "mean softplus hinge of max |Rs − target| − limit",
                              "max_iterations": YIELD_POLISH_MAX_ITERATIONS,
                              "random_seed": YIELD_RANDOM_SEED,
                              "distribution": "uniform within the ± thickness limit (Sobol)"},
