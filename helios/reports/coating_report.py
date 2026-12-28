@@ -44,6 +44,51 @@ def _thickness_description(summary):
     return f"±{100 * configuration['thickness_fraction']:g}% of each film"
 
 
+def _mirror_yield_section(summary, design):
+    """Per-mirror coating yield: this analysis's draws next to the design run's."""
+    limit_pp = 100 * summary["tolerance"]["configuration"]["coating_max_rs_error_limit"]
+    targets = {record["index"]: record["target_reflectance"]["values"] for record in design["mirrors"]}
+
+    def percent(value, digits=1):
+        return "—" if value is None else f"{100 * value:.{digits}f}%"
+
+    def points(value):
+        return "—" if value is None else f"{100 * value:.2f}"
+
+    rows = []
+    for mirror in summary["mirrors"]:
+        index = mirror["mirror"]
+        build_errors = mirror.get("rs_max_error_percentiles") or {}
+        saved_tolerance = mirror.get("saved_tolerance_validation") or {}
+        rows.append([
+            f"M{index}",
+            percent(float(np.mean(targets[index])), 2),
+            points(mirror["max_rs_error"]),
+            f"{points(build_errors.get('p50'))} / {points(build_errors.get('p95'))}",
+            percent(mirror.get("tolerance_pass_fraction")),
+            percent(saved_tolerance.get("yield_fraction")),
+        ])
+    all_pass = summary["tolerance"].get("all_mirrors_coating_pass_fraction")
+    return (
+        "<h2>Yield per mirror</h2>"
+        + _table(
+            ["Mirror", "Mean target R", "Nominal max |Rs − target| / pp",
+             "Built max |Rs − target| P50 / P95 / pp",
+             f"Coating yield ({summary['tolerance']['samples']} builds)",
+             "Design-run yield"],
+            rows,
+        )
+        + f"<p>A wafer passes when its worst |Rs − target| stays ≤ {limit_pp:.1f} pp "
+        f"({escape(summary['mirrors'][0].get('max_rs_error_spec', ''))}). Thickness errors: "
+        f"{escape(str(summary['tolerance']['configuration']['thickness_tolerance']))}. "
+        "Coating yield uses this analysis's draws; design-run yield is the coating "
+        "designer's own Monte Carlo (its sample count and angle grid), for comparison. "
+        + (f"All {len(summary['mirrors'])} mirrors pass together in {percent(all_pass)} of "
+           "simulated builds (each wafer drawn independently)." if all_pass is not None else "")
+        + "</p>"
+    )
+
+
 def render_coating_report(run_dir, summary, arrays, design):
     run_dir = Path(run_dir)
     body = [
@@ -165,6 +210,7 @@ def render_coating_report(run_dir, summary, arrays, design):
             f"{summary['tolerance']['system_pass_fraction']:.3%}. This is not a supplier yield estimate. "
             "The separate coating pass fractions use the recorded maximum Rs-error criterion.</p>"
         )
+        body.append(_mirror_yield_section(summary, design))
         fig = make_subplots(
             rows=1,
             cols=2,
