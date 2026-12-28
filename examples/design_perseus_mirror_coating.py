@@ -122,10 +122,19 @@ POLARIZATION = "s"                  # 100% s input; incident p power is zero
 NUM_WAVELENGTHS = 120               # target sample points across the band
 NUM_ANGLES = 5                      # AOI samples across the swept range
 
-# Alternating high/low-index films (DBR-style contrast) in GLASS.
+# Alternating high/low-index films (DBR-style contrast) in GLASS. These are
+# the optimized films; BONDING_FILM (if any) comes on top of them.
 # NUM_SEED_FILMS = 11                 # 11 films hold the display fit AND the suppression
-NUM_SEED_FILMS = 19
+NUM_SEED_FILMS = 13
 THICKNESS_BOUNDS_NM = (15.0, 200.0)
+# Fixed-thickness film the design light meets first (layers[0]; deposited
+# last). Optowide contact-bonds the wafers (no glue) onto this SiO2. It is
+# not optimized, but the tolerance Monte Carlo perturbs it like every film.
+# Above SiO2's ~62° critical angle in BASF2 it is a thin frustrated-TIR
+# barrier: on mirror 3 it raised the 60–75° mean R from ~4% to ~6% and the
+# seen sun ghost by ~35–40% (2026-12-28 study; 13 + 1 beat 15 + 1).
+# None → no bonding film.
+BONDING_FILM = dict(material_path="optowide.SiO2", thickness_nm=15.0)
 
 
 # ── Coating materials (switch with COATING_MATERIALS below) ─────────────────
@@ -706,9 +715,18 @@ def _seed_layers(materials: CoatingMaterials, thickness_high, thickness_low,
                  glass=GLASS, film_thicknesses=None) -> list:
     """Alternating high/low seed films of ``materials`` embedded in ``glass``.
 
-    ``film_thicknesses`` (one per film) overrides the uniform high/low seed.
+    ``BONDING_FILM`` (if set) is prepended as a fixed-thickness film facing the
+    incident medium. ``film_thicknesses`` (one per optimized film, not
+    counting the bonding film) overrides the uniform high/low seed.
     """
     layers = [Layer(material=glass)]
+    if BONDING_FILM is not None:
+        layers.append(Layer(
+            material=CoatingMaterials._resolve(BONDING_FILM["material_path"]),
+            thickness=BONDING_FILM["thickness_nm"],
+            thickness_tolerance=_atlas_thickness_sigma_nm(BONDING_FILM["thickness_nm"]),
+            vary_thickness=False,
+        ))
     for film_index in range(NUM_SEED_FILMS):
         is_high = film_index % 2 == 0
         if film_thicknesses is not None:
@@ -1859,7 +1877,10 @@ def main():
           f"{COATING_MATERIALS.low_index_material.name} ('{COATING_MATERIALS.name}'"
           f"{', tunable index' if COATING_MATERIALS.is_tunable else ''}), "
           f"thin H={seed_thickness_high:.0f}nm, "
-          f"L=QWOT@{aoi_design:.0f}° {seed_thickness_low:.0f}nm")
+          f"L=QWOT@{aoi_design:.0f}° {seed_thickness_low:.0f}nm"
+          + (f" + fixed {BONDING_FILM['thickness_nm']:g} nm "
+             f"{CoatingMaterials._resolve(BONDING_FILM['material_path']).name} bonding film "
+             "(faces the incident medium)" if BONDING_FILM is not None else ""))
     print(f"display λ     : {DISPLAY_WAVELENGTHS} — "
           + (", ".join(f"{start:.0f}–{end:.0f} nm" for start, end in bands)
              if DISPLAY_WAVELENGTHS == "led_bands" else f"{band[0]:.0f}–{band[1]:.0f} nm")
@@ -2054,6 +2075,11 @@ def main():
             },
             "seed": {
                 "num_films": NUM_SEED_FILMS,
+                "bonding_film": (dict(
+                    material=CoatingMaterials._resolve(BONDING_FILM["material_path"]).name,
+                    thickness_nm=BONDING_FILM["thickness_nm"], optimized=False,
+                    position="layers[0], faces the incident medium, deposited last")
+                    if BONDING_FILM is not None else None),
                 "n_high": high_index, "n_low": low_index,
                 "thickness_high_nm": seed_thickness_high,
                 "thickness_low_nm": seed_thickness_low,
