@@ -78,6 +78,7 @@ def test_serialized_atlas_and_legacy_material_names():
         ("balzers_nb2o5", "balzers_Nb2O5"),
         ("optowide_al2o3", "Optowide_Al2O3"),
         ("optowide_nb2o5", "Optowide_Nb2O5"),
+        ("optowide_sio2", "Optowide_SiO2"),
     ],
 )
 def test_local_material_names_and_compatibility_imports_share_instances(
@@ -119,6 +120,8 @@ def test_local_material_tables_load_only_once_when_requested():
             assert "optowide_al2o3" in dir(local)
             assert "optowide_nb2o5" in dir(core)
             assert "optowide_nb2o5" in dir(local)
+            assert "optowide_sio2" in dir(core)
+            assert "optowide_sio2" in dir(local)
             assert "CUSTOM_MATERIALS_BY_NAME" in dir(local)
             assert loaded == []
 
@@ -137,16 +140,20 @@ def test_local_material_tables_load_only_once_when_requested():
             assert catalog[local.balzers_nb2o5.name] is local.balzers_nb2o5
             assert catalog[local.optowide_al2o3.name] is local.optowide_al2o3
             assert catalog[local.optowide_nb2o5.name] is local.optowide_nb2o5
+            assert catalog[local.optowide_sio2.name] is local.optowide_sio2
             assert core.balzers_nb2o5 is local.balzers_nb2o5
             assert core.optowide_al2o3 is local.optowide_al2o3
             assert core.optowide_nb2o5 is local.optowide_nb2o5
+            assert core.optowide_sio2 is local.optowide_sio2
             assert set(catalog) == {
                 glass.name, local.balzers_nb2o5.name,
-                local.optowide_al2o3.name, local.optowide_nb2o5.name
+                local.optowide_al2o3.name, local.optowide_nb2o5.name,
+                local.optowide_sio2.name
             }
             assert loaded == [
                 glass.name, local.balzers_nb2o5.name,
-                local.optowide_al2o3.name, local.optowide_nb2o5.name
+                local.optowide_al2o3.name, local.optowide_nb2o5.name,
+                local.optowide_sio2.name
             ]
         """)
     result = subprocess.run(

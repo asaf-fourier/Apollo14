@@ -40,10 +40,20 @@ def _read_material(definition):
     return np.loadtxt(StringIO(definition), skiprows=1, comments="!", ndmin=2)
 
 
-@pytest.mark.parametrize("attribute", ["optowide_al2o3", "optowide_nb2o5"])
-def test_stack_respects_zemax_limit_and_bounds_error_at_every_optowide_source_sample(attribute):
+@pytest.mark.parametrize(
+    ("attribute", "serialized_name"),
+    [
+        ("optowide_al2o3", "Optowide_Al2O3"),
+        ("optowide_nb2o5", "Optowide_Nb2O5"),
+        ("optowide_sio2", "Optowide_SiO2"),
+    ],
+)
+def test_stack_respects_zemax_limit_and_bounds_error_at_every_optowide_source_sample(
+    attribute, serialized_name
+):
     material = getattr(coating_materials, attribute)
     layer = _layer(material)
+    layer["material"] = serialized_name
     # Saved reference indices must not replace any of the CSV's optical data.
     layer.update(n=9.0, k=0.4)
     block = stack_coating("STACK_M0", [layer], (431.0, 654.0))

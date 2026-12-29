@@ -55,6 +55,11 @@ _MATERIAL_DEFINITIONS = {
         name="Optowide_Nb2O5",
         filename="optowide_nb2o5.csv",
     ),
+    "optowide_sio2": _TabulatedMaterialDefinition(
+        name="Optowide_SiO2",
+        filename="optowide_sio2.csv",
+        aliases=("optowide_sio2",),
+    ),
 }
 _DEFINITIONS_BY_NAME = {
     name: definition
