@@ -46,41 +46,47 @@ def _thickness_description(summary):
 
 def _mirror_yield_section(summary, design):
     """Per-mirror coating yield: this analysis's draws next to the design run's."""
-    limit_pp = 100 * summary["tolerance"]["configuration"]["coating_max_rs_error_limit"]
+    configuration = summary["tolerance"]["configuration"]
+    color_spec = configuration.get("coating_max_luminance_error_limit") is not None
     targets = {record["index"]: record["target_reflectance"]["values"] for record in design["mirrors"]}
 
     def percent(value, digits=1):
         return "—" if value is None else f"{100 * value:.{digits}f}%"
 
-    def points(value):
-        return "—" if value is None else f"{100 * value:.2f}"
+    def number(value):
+        return "—" if value is None else f"{value:.4f}"
+
+    def spread(percentiles, formatter):
+        percentiles = percentiles or {}
+        return f"{formatter(percentiles.get('p50'))} / {formatter(percentiles.get('p95'))}"
 
     rows = []
     for mirror in summary["mirrors"]:
-        index = mirror["mirror"]
-        build_errors = mirror.get("rs_max_error_percentiles") or {}
         saved_tolerance = mirror.get("saved_tolerance_validation") or {}
-        rows.append([
-            f"M{index}",
-            percent(float(np.mean(targets[index])), 2),
-            points(mirror["max_rs_error"]),
-            f"{points(build_errors.get('p50'))} / {points(build_errors.get('p95'))}",
-            percent(mirror.get("tolerance_pass_fraction")),
-            percent(saved_tolerance.get("yield_fraction")),
-        ])
+        row = [f"M{mirror['mirror']}", percent(float(np.mean(targets[mirror["mirror"]])), 2)]
+        if color_spec:
+            row += [percent(mirror["max_luminance_error"]), number(mirror["max_delta_xy"]),
+                    spread(mirror.get("luminance_error_percentiles"), percent),
+                    spread(mirror.get("delta_xy_percentiles"), number)]
+        else:
+            row += [percent(mirror["max_rs_error"], 2),
+                    spread(mirror.get("rs_max_error_percentiles"), lambda v: percent(v, 2))]
+        row += [percent(mirror.get("tolerance_pass_fraction")),
+                percent(saved_tolerance.get("yield_fraction"))]
+        rows.append(row)
+    headers = ["Mirror", "Mean target R"]
+    headers += (["Nominal luminance error", "Nominal white Δxy",
+                 "Built luminance error P50 / P95", "Built white Δxy P50 / P95"] if color_spec
+                else ["Nominal max |Rs − target|", "Built max |Rs − target| P50 / P95"])
+    headers += [f"Coating yield ({summary['tolerance']['samples']} builds)", "Design-run yield"]
     all_pass = summary["tolerance"].get("all_mirrors_coating_pass_fraction")
+    spec = configuration.get("coating_spec") or (
+        f"max |Rs − target| ≤ {100 * configuration['coating_max_rs_error_limit']:.1f} pp")
     return (
         "<h2>Yield per mirror</h2>"
-        + _table(
-            ["Mirror", "Mean target R", "Nominal max |Rs − target| / pp",
-             "Built max |Rs − target| P50 / P95 / pp",
-             f"Coating yield ({summary['tolerance']['samples']} builds)",
-             "Design-run yield"],
-            rows,
-        )
-        + f"<p>A wafer passes when its worst |Rs − target| stays ≤ {limit_pp:.1f} pp "
-        f"({escape(summary['mirrors'][0].get('max_rs_error_spec', ''))}). Thickness errors: "
-        f"{escape(str(summary['tolerance']['configuration']['thickness_tolerance']))}. "
+        + _table(headers, rows)
+        + f"<p>A wafer passes when {escape(spec)}. Thickness errors: "
+        f"{escape(str(configuration['thickness_tolerance']))}. "
         "Coating yield uses this analysis's draws; design-run yield is the coating "
         "designer's own Monte Carlo (its sample count and angle grid), for comparison. "
         + (f"All {len(summary['mirrors'])} mirrors pass together in {percent(all_pass)} of "

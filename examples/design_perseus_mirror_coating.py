@@ -67,11 +67,14 @@ Run::
 # Atlas must precede JAX here, so this intentionally differs from isort order.
 # ruff: noqa: I001
 import copy
+import hashlib
 import json
 import multiprocessing
 import os
+import resource
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -361,8 +364,30 @@ ATLAS_TOLERANCE_SIGMA_DIVISOR = 3.0
 ROBUST_OPTIMIZATION_SAMPLES = 32
 TOLERANCE_VALIDATION_SAMPLES = 1024
 TOLERANCE_VALIDATION_BATCH_SIZE = 64
+# Display spec — what "yield" counts and what the yield term optimizes. Per
+# mirror, at every design angle, the panel light it reflects must keep
+#   luminance  within ±TOLERANCE_MAX_LUMINANCE_ERROR (relative) of the target's, and
+#   white point within Δxy ≤ TOLERANCE_MAX_DELTA_XY of the target's (CIE 1931).
+# Derived 2026-12-28 from the eyebox requirement "≥ 50% of peak brightness;
+# D65 distance as today's designs":
+#   luminance — with random per-mirror brightness errors (8 wafers, ideal
+#     eyebox of 2026-12-22), ±10% keeps the ≥50%-of-peak eyebox within 0.4 pp
+#     (median) / 2.4 pp (95th percentile) of the ideal's coverage (±15%:
+#     1.0 / 4.6 pp; alternating ±15%: 19.5 pp);
+#   color — the coating's spectral features shift with angle (blue rises and
+#     red falls across the AOI range, ±12% per band on the 2026-12-28 designs)
+#     and ±1 nm films spread it further: today's builds shift each mirror's
+#     white by Δxy 0.03–0.04 (median) / 0.05–0.07 (95th percentile), i.e. the
+#     ~0.045 from ideal seen at the eyebox. 0.05 ≈ their 90th percentile, so
+#     color may not get worse than today but is not pushed below it.
+# A ±10% per-LED-band spec was tried first: it failed on that accepted color
+# tilt (yield ~1%) although luminance passed in 27–62% of builds.
+TOLERANCE_MAX_LUMINANCE_ERROR = 0.10
+TOLERANCE_MAX_DELTA_XY = 0.05
+# The former spec — worst single |Rs − target| ≤ 1 pp — is still reported
+# ("max |Rs − target|" yield) but no longer drives yield or the optimization.
 TOLERANCE_MAX_RS_ERROR = 0.01
-# Where the display spec (max |Rs − target| ≤ TOLERANCE_MAX_RS_ERROR) is judged:
+# Where the max |Rs − target| figure (TOLERANCE_MAX_RS_ERROR) is judged:
 #   "emission" — only display samples where the panel emits ≥ EMISSION_THRESHOLD
 #                of peak (the band margins are fitted but not judged: an error
 #                where almost no light is emitted is invisible);
@@ -459,8 +484,17 @@ SEED_LOOP_COUNT = 40                 # ≤ 1 → the multi-start / warm-start fl
 PREVIOUS_DESIGN_JSON = "examples/reports/coating_seed_study/2026-12-28_best_17_films.json"
 # Worker processes, one pinned core each (designs are single-core jobs; one
 # multi-threaded JAX process per core oversubscribes the CPU). None → all
-# cores but two. Each worker needs ~1.5–2 GB of RAM.
+# cores but two, capped so SEED_LOOP_WORKER_MEMORY_GB fits in the available
+# RAM: on 2026-12-28 62 workers on a 123 GB VM were OOM-killed after 2 h
+# (one worker had grown to 3.2 GB). Every start runs in a fresh process, so
+# compiled kernels do not pile up from one start to the next.
 SEED_LOOP_WORKERS = None
+SEED_LOOP_WORKER_MEMORY_GB = 3.0
+# Every finished start is saved here (one JSON per mirror/start, in a folder
+# named by a fingerprint of the settings), so a crashed or stopped run resumes
+# where it left off: rerun the script with the same settings. Delete the
+# folder to force a fresh run (code changes are not part of the fingerprint).
+SEED_LOOP_CHECKPOINT_ROOT = "examples/reports/coating_seed_loop_checkpoints"
 
 # ── Yield term (manufacturing yield inside the cost function) ───────────────
 # Yield itself (fraction of builds with max |Rs − target| ≤ the spec limit) is
@@ -479,13 +513,19 @@ SEED_LOOP_WORKERS = None
 #   YIELD_POLISH    — after the robust polish, L-BFGS-B on robust merit +
 #                     YIELD_WEIGHT · term with YIELD_SAMPLES builds.
 # That polish objective ("score") also picks the seed-loop winner (it is
-# computed even when YIELD_POLISH is off). The term is in reflectance units
-# (0.008 = builds miss the spec by 0.8 pp on average): with merits ~4–6e-5,
-# YIELD_WEIGHT = 5e-3 makes 0.8 pp of expected excess worth about one merit.
+# computed even when YIELD_POLISH is off). The term is in spec units:
+# a build's violation is max(|luminance error| / TOLERANCE_MAX_LUMINANCE_ERROR,
+# Δxy / TOLERANCE_MAX_DELTA_XY) over the design angles (≤ 1 passes), and the
+# term is the mean excess over 1 (0.5 = builds overshoot the spec by half of
+# it on average). Under the former 1 pp spec the 2026-12-28 calibration on
+# mirror 3 gave (weight, yield, seen ghost): 0 → 0.6%, 0.058%; 2e-3 → 5.7%,
+# 0.076%; 5e-3 → 8.2%, 0.087%; 1.5e-2 → 9.3%, 0.097%, and ghost matters more
+# than yield, so 2e-3 (≈ 25% of the merit at a typical excess) was kept;
+# 2e-5 is its counterpart here (typical excess ~0.5). Not yet calibrated.
 YIELD_IN_SEARCH = True
 YIELD_POLISH = True
-YIELD_WEIGHT = 5e-3
-YIELD_HINGE_WIDTH = 0.0015           # 0.15 pp: rounds the hinge at the limit
+YIELD_WEIGHT = 2e-5
+YIELD_HINGE_WIDTH = 0.1              # in spec units (1 = at the limit): rounds the hinge
 YIELD_SEARCH_SAMPLES = 32
 YIELD_SAMPLES = 128
 YIELD_POLISH_MAX_ITERATIONS = 100
@@ -1272,16 +1312,16 @@ def multi_start_design_mirror(mirror_index, target_wavelengths_nm, target_reflec
 
 def _yield_term_function(stack, param_layout, display_target, mirror_index, fixed_nk_data,
                          num_samples):
-    """Return params → (yield term, worst |Rs − target| per simulated build).
+    """Return params → (yield term, worst normalized violation per simulated build).
 
     Builds are ``num_samples`` fixed Sobol draws, uniform within each film's
     ± thickness limit (as in :func:`validate_manufacturing_tolerance`, but with
     YIELD_RANDOM_SEED, so the validation stays an independent check). Each
-    build is judged like the display spec: worst |Rs − target| over the
-    display target's wavelengths that the spec covers, at its angles. The
-    term is the mean softplus hinge of the excess over the spec limit — the
-    expected spec violation, in reflectance units: a failing build adds its
-    excess (so the gradient never vanishes), a passing one adds ~0.
+    build is judged like the display spec: its worst normalized violation
+    (:func:`display_spec_violation`, ≤ 1 passes) over the display target's
+    angles. The term is the mean softplus hinge of the violation's excess over
+    1 — the expected spec violation: a failing build adds its excess (so the
+    gradient never vanishes), a passing one adds ~0.
     """
     if num_samples <= 0 or num_samples & (num_samples - 1):
         raise ValueError("yield sample counts must be positive powers of two")
@@ -1295,7 +1335,7 @@ def _yield_term_function(stack, param_layout, display_target, mirror_index, fixe
     wavelengths = jnp.asarray(display_target.get_wavelength_array())   # m
     angles = jnp.asarray(display_target.get_angle_array())             # rad
     target = jnp.asarray(display_target.get_target_reflectance())[:, None]
-    spec_mask = jnp.asarray(_display_spec_mask(np.asarray(wavelengths) * 1e9))[:, None]
+    color_matrix = jnp.asarray(_display_color_matrix(np.asarray(wavelengths) * 1e9))
 
     def yield_term(params):
         thicknesses, tunable_indices = param_layout.unpack(params)
@@ -1304,11 +1344,11 @@ def _yield_term_function(stack, param_layout, display_target, mirror_index, fixe
             reflectance, _ = compute_rt_polarized(
                 stack, wavelengths, angles, thicknesses + errors, tunable_indices,
                 fixed_nk_data)
-            return jnp.max(jnp.where(spec_mask, jnp.abs(reflectance[..., 0] - target), 0.0))
+            return display_spec_violation(reflectance[..., 0], target, color_matrix)
 
         worst_errors = jax.vmap(worst_error)(thickness_errors)
         excess = YIELD_HINGE_WIDTH * jax.nn.softplus(
-            (worst_errors - TOLERANCE_MAX_RS_ERROR) / YIELD_HINGE_WIDTH)
+            (worst_errors - 1.0) / YIELD_HINGE_WIDTH)
         return jnp.mean(excess), worst_errors
 
     return yield_term
@@ -1390,7 +1430,7 @@ def yield_polish(result, final_target, mirror_index):
         worst_errors = np.asarray(worst_errors)
         return dict(score=float(value), robust_merit=float(robust_merit),
                     expected_excess=float(expected_excess),
-                    sample_yield=float(np.mean(worst_errors <= TOLERANCE_MAX_RS_ERROR)),
+                    sample_yield=float(np.mean(worst_errors <= 1.0)),
                     worst_error_median=float(np.median(worst_errors)))
 
     def objective(params):
@@ -1494,19 +1534,59 @@ def _config_snapshot() -> dict:
     """
     plain = (bool, int, float, str, tuple, list, dict, type(None))
     return {name: value for name, value in globals().items()
-            if name.isupper() and isinstance(value, plain)}
+            if name.isupper() and not name.startswith("_") and isinstance(value, plain)}
 
 
 def _seed_loop_worker_init(core_queue, config):
-    """Apply the parent's settings, pin to one core, silence progress output."""
+    """Apply the parent's settings and silence progress output (once per process)."""
     globals().update(config)
     globals().update(LBFGS_PROGRESS=False, VERBOSE_OPTIMIZATION=False)
-    os.sched_setaffinity(0, {core_queue.get()})
+    _SEED_LOOP_WORKER_STATE["core_queue"] = core_queue
+
+
+def _seed_loop_fingerprint() -> str:
+    """Hash of the settings that shape a start's result (checkpoint folder name)."""
+    ignored = {"SEED_LOOP_WORKERS", "SEED_LOOP_WORKER_MEMORY_GB", "SEED_LOOP_COUNT",
+               "SEED_LOOP_CHECKPOINT_ROOT", "MIRROR_INDICES", "OUTPUT_ROOT", "LBFGS_PROGRESS",
+               "VERBOSE_OPTIMIZATION", "SAVE_PER_MIRROR_PLOTS", "SAVE_ANGULAR_MAPS",
+               "TOLERANCE_VALIDATION_SAMPLES", "TOLERANCE_VALIDATION_BATCH_SIZE"}
+    settings = {name: value for name, value in _config_snapshot().items()
+                if name not in ignored}
+    previous = Path(PREVIOUS_DESIGN_JSON) if PREVIOUS_DESIGN_JSON else None
+    settings["previous_design_sha256"] = (hashlib.sha256(previous.read_bytes()).hexdigest()
+                                          if previous is not None and previous.is_file() else None)
+    settings["source_report"] = str(REPORT_DIR or _latest_report_dir())
+    settings["coating_materials"] = COATING_MATERIALS.describe()
+    settings["glass"] = GLASS.name
+    return hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+
+def _seed_loop_checkpoint_path(mirror_index, start_index) -> Path:
+    return (Path(SEED_LOOP_CHECKPOINT_ROOT) / _seed_loop_fingerprint()
+            / f"mirror_{mirror_index}_start_{start_index:02d}.json")
 
 
 def _seed_loop_task(mirror_index, start_index) -> dict:
+    """One start of one mirror, pinned to a free core; checkpointed on success."""
+    core_queue = _SEED_LOOP_WORKER_STATE["core_queue"]
+    core = core_queue.get()
+    os.sched_setaffinity(0, {core})
+    try:
+        entry = _seed_loop_start(mirror_index, start_index)
+    finally:
+        core_queue.put(core)
+    entry["peak_rss_gb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 2)
+    path = _seed_loop_checkpoint_path(mirror_index, start_index)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(entry, default=float))
+    temporary.replace(path)
+    return entry
+
+
+def _seed_loop_start(mirror_index, start_index) -> dict:
     """One start of one mirror (runs in a worker process); returns its summary."""
-    if not _SEED_LOOP_WORKER_STATE:
+    if "context" not in _SEED_LOOP_WORKER_STATE:
         _SEED_LOOP_WORKER_STATE["context"] = _design_context()
         _SEED_LOOP_WORKER_STATE["previous"] = _previous_film_thicknesses(PREVIOUS_DESIGN_JSON)
     context = _SEED_LOOP_WORKER_STATE["context"]
@@ -1543,6 +1623,7 @@ def _seed_loop_task(mirror_index, start_index) -> dict:
         sample_yield=result.yield_polish["after" if result.yield_polish["improved"]
                                          else "before"]["sample_yield"],
         spec_max_abs_error=_validation_metrics(result)["s_spec_max_abs_error"],
+        spec_violation=_validation_metrics(result)["spec_violation"],
         ghost_mean=ghost["mean"], ghost_delta_xy=ghost["delta_xy"],
         film_thicknesses_nm=[float(layer.thickness)
                              for layer in result.layers[1:-1]][bonding_offset:],
@@ -1579,34 +1660,56 @@ def seed_loop_design_mirrors(mirror_indices, context) -> dict:
     log of every start (score, robust merit, soft yield, ghost, time).
     """
     available_cores = sorted(os.sched_getaffinity(0))
-    tasks = [(mirror_index, start_index) for start_index in range(SEED_LOOP_COUNT)
-             for mirror_index in mirror_indices]
-    workers = min(len(tasks), SEED_LOOP_WORKERS or max(1, len(available_cores) - 2))
+    all_tasks = [(mirror_index, start_index) for start_index in range(SEED_LOOP_COUNT)
+                 for mirror_index in mirror_indices]
+    entries = {mirror_index: [] for mirror_index in mirror_indices}
+    tasks = []
+    for task in all_tasks:
+        path = _seed_loop_checkpoint_path(*task)
+        if path.is_file():
+            entries[task[0]].append(json.loads(path.read_text()))
+        else:
+            tasks.append(task)
+    available_gb = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30
+    workers = SEED_LOOP_WORKERS or max(1, min(len(available_cores) - 2,
+                                              int(available_gb // SEED_LOOP_WORKER_MEMORY_GB)))
+    workers = max(1, min(len(tasks), workers))
     process_context = multiprocessing.get_context("spawn")
     core_queue = process_context.Queue()
     for core in available_cores[-workers:]:
         core_queue.put(core)
-    print(f"seed loop     : {len(tasks)} starts ({SEED_LOOP_COUNT} × {len(mirror_indices)} "
-          f"mirrors) on {workers} single-core workers", flush=True)
+    print(f"seed loop     : {len(all_tasks)} starts ({SEED_LOOP_COUNT} × {len(mirror_indices)} "
+          f"mirrors), {len(all_tasks) - len(tasks)} resumed from "
+          f"{_seed_loop_checkpoint_path(0, 0).parent}; {len(tasks)} to run on {workers} "
+          f"single-core workers ({available_gb:.0f} GB available, "
+          f"{SEED_LOOP_WORKER_MEMORY_GB:g} GB each)", flush=True)
     # Single-threaded XLA in the workers: one pinned core each.
     parent_xla_flags = os.environ.get("XLA_FLAGS")
     os.environ["XLA_FLAGS"] = "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
-    entries = {mirror_index: [] for mirror_index in mirror_indices}
     try:
+        # One start per process: compiled kernels are freed between starts.
         with ProcessPoolExecutor(max_workers=workers, mp_context=process_context,
                                  initializer=_seed_loop_worker_init,
-                                 initargs=(core_queue, _config_snapshot())) as pool:
+                                 initargs=(core_queue, _config_snapshot()),
+                                 max_tasks_per_child=1) as pool:
             futures = {pool.submit(_seed_loop_task, *task): task for task in tasks}
-            for finished, future in enumerate(as_completed(futures), 1):
-                entry = future.result()
+            for finished, future in enumerate(as_completed(futures), len(all_tasks) - len(tasks) + 1):
+                try:
+                    entry = future.result()
+                except BrokenProcessPool as error:
+                    raise RuntimeError(
+                        "a seed-loop worker died (out of memory? lower SEED_LOOP_WORKERS or raise "
+                        "SEED_LOOP_WORKER_MEMORY_GB); finished starts are checkpointed — rerun "
+                        "to resume") from error
                 entries[entry["mirror"]].append(entry)
                 best = min(entries[entry["mirror"]], key=lambda item: item["score"])
-                print(f"  [{finished}/{len(tasks)}] mirror {entry['mirror']} start "
+                print(f"  [{finished}/{len(all_tasks)}] mirror {entry['mirror']} start "
                       f"{entry['start']:>2} ({entry['seed_stack']}): score {entry['score']:.4e}  "
-                      f"robust {entry['robust_merit']:.4e}  excess {100 * entry['expected_excess']:.2f}pp  "
+                      f"robust {entry['robust_merit']:.4e}  excess {entry['expected_excess']:.2f}  "
                       f"sample yield {entry['sample_yield']:.1%}"
                       + f"  ghost {100 * entry['ghost_mean']:.3f}%  "
-                      f"spec {100 * entry['spec_max_abs_error']:.2f}pp  [{entry['seconds']:.0f}s]"
+                      f"violation {entry['spec_violation']:.2f}  "
+                      f"[{entry['seconds']:.0f}s, {entry['peak_rss_gb']:.1f} GB]"
                       f"  (mirror best: start {best['start']}, {best['score']:.4e})", flush=True)
     finally:
         if parent_xla_flags is None:
@@ -1947,6 +2050,50 @@ def save_mirror_plot_html(result, angular, aoi_range, path: Path,
     figure.write_html(str(path), include_plotlyjs="cdn")
 
 
+def _display_color_matrix(wavelengths_nm) -> np.ndarray:
+    """(3, wavelength) matrix: R(λ) on the display grid → XYZ of reflected panel light."""
+    wavelengths_nm = np.asarray(wavelengths_nm, dtype=float)
+    spec_wavelengths_nm, spec_radiance = projector_spectrum()
+    radiance = np.interp(wavelengths_nm, spec_wavelengths_nm, spec_radiance)
+    # cie1931_xyz_np is linear in the spectrum: unit spectra give its columns.
+    unit_spectra = np.eye(wavelengths_nm.size)
+    color_matching = np.stack([np.asarray(cie1931_xyz_np(spectrum, wavelengths_nm),
+                                          dtype=float).reshape(-1)[:3]
+                               for spectrum in unit_spectra], axis=1)
+    return color_matching * radiance[None, :]
+
+
+def display_spec_errors(rs, target, color_matrix):
+    """Luminance error and white-point shift of the reflected panel light, per angle.
+
+    ``rs`` is (..., wavelength, angle), ``target`` (wavelength, 1),
+    ``color_matrix`` from :func:`_display_color_matrix`. Returns
+    (luminance_error, delta_xy), each (..., angle): relative luminance error
+    and CIE 1931 xy distance from the target's reflected white. Works on NumPy
+    and JAX arrays.
+    """
+    xyz = color_matrix @ rs
+    expected = color_matrix @ target
+    luminance_error = xyz[..., 1, :] / expected[1] - 1.0
+    chromaticity = xyz[..., :2, :] / xyz.sum(axis=-2, keepdims=True)
+    expected_chromaticity = expected[:2] / expected.sum(axis=0)
+    delta_xy = (((chromaticity - expected_chromaticity) ** 2).sum(axis=-2)) ** 0.5
+    return luminance_error, delta_xy
+
+
+def display_spec_violation(rs, target, color_matrix):
+    """Worst normalized spec violation over the angles (≤ 1 passes); shape (...).
+
+    max(|luminance error| / TOLERANCE_MAX_LUMINANCE_ERROR, Δxy / TOLERANCE_MAX_DELTA_XY).
+    """
+    luminance_error, delta_xy = display_spec_errors(rs, target, color_matrix)
+    luminance_part = abs(luminance_error) / TOLERANCE_MAX_LUMINANCE_ERROR
+    color_part = delta_xy / TOLERANCE_MAX_DELTA_XY
+    # Elementwise max written with operators, so NumPy and traced JAX arrays both work.
+    worst_part = 0.5 * (luminance_part + color_part + abs(luminance_part - color_part))
+    return worst_part.max(axis=-1)
+
+
 def _display_spec_mask(wavelengths_nm) -> np.ndarray:
     """Display samples the spec is judged on (see TOLERANCE_SPEC_WAVELENGTHS)."""
     wavelengths_nm = np.asarray(wavelengths_nm, dtype=float)
@@ -1986,6 +2133,8 @@ def _validation_metrics(result) -> dict:
     worst_angle_idx = int(np.argmax(rms_by_angle))
     spec_mask = _display_spec_mask(result.wavelengths_nm)
     spectrum_weights = _display_spectrum_weights(result.wavelengths_nm)
+    color_matrix = _display_color_matrix(result.wavelengths_nm)
+    luminance_error, delta_xy = display_spec_errors(rs, target, color_matrix)
 
     per_angle = []
     for angle_idx, angle_deg in enumerate(angles):
@@ -2009,6 +2158,12 @@ def _validation_metrics(result) -> dict:
         "s_target_max_abs_error": float(np.max(np.abs(s_error))),
         "spec_wavelengths": TOLERANCE_SPEC_WAVELENGTHS,
         "s_spec_max_abs_error": float(np.max(np.abs(s_error[spec_mask]))),
+        # The display spec (see TOLERANCE_MAX_LUMINANCE_ERROR / TOLERANCE_MAX_DELTA_XY).
+        "luminance_max_relative_error": float(np.max(np.abs(luminance_error))),
+        "delta_xy_max": float(np.max(delta_xy)),
+        "spec_violation": float(display_spec_violation(rs, target, color_matrix)),
+        "luminance_relative_error_per_angle": np.asarray(luminance_error).tolist(),
+        "delta_xy_per_angle": np.asarray(delta_xy).tolist(),
         "s_projector_weighted_rmse": float(np.sqrt(
             spectrum_weights @ np.mean(np.square(s_error), axis=1) / spectrum_weights.sum())),
         "worst_angle_deg": float(angles[worst_angle_idx]),
@@ -2105,6 +2260,9 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
     sample_spec_max_error = []
     sample_weighted_rmse = []
     sample_p_max = []
+    sample_luminance_error = []
+    sample_delta_xy = []
+    color_matrix = _display_color_matrix(result.wavelengths_nm)
     sample_suppression_worst = []
     sample_suppression_perceived_worst = []
     for start in range(0, TOLERANCE_VALIDATION_SAMPLES,
@@ -2124,12 +2282,20 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
         sample_weighted_rmse.append(np.sqrt(
             np.mean(np.square(s_error), axis=2) @ spectrum_weights / spectrum_weights.sum()))
         sample_p_max.append(np.max(reflectance[..., 1], axis=(1, 2)))
+        luminance_error, delta_xy = display_spec_errors(reflectance[..., 0], target,
+                                                        color_matrix)
+        sample_luminance_error.append(np.max(np.abs(luminance_error), axis=-1))
+        sample_delta_xy.append(np.max(delta_xy, axis=-1))
 
     sample_rmse = np.concatenate(sample_rmse)
     sample_max_error = np.concatenate(sample_max_error)
     sample_spec_max_error = np.concatenate(sample_spec_max_error)
     sample_weighted_rmse = np.concatenate(sample_weighted_rmse)
     sample_p_max = np.concatenate(sample_p_max)
+    sample_luminance_error = np.concatenate(sample_luminance_error)
+    sample_delta_xy = np.concatenate(sample_delta_xy)
+    sample_passes = ((sample_luminance_error <= TOLERANCE_MAX_LUMINANCE_ERROR)
+                     & (sample_delta_xy <= TOLERANCE_MAX_DELTA_XY))
     sample_suppression_worst = np.concatenate(sample_suppression_worst)
     sample_suppression_perceived_worst = np.concatenate(sample_suppression_perceived_worst)
     percentiles = [50, 90, 95, 99, 100]
@@ -2146,10 +2312,24 @@ def validate_manufacturing_tolerance(result, *, seed: int, band_nm) -> dict:
         "index_error_distribution": "Gaussian",
         "index_sigma": (COATING_MATERIALS.index_tolerance
                         if COATING_MATERIALS.is_tunable else None),
+        "spec": (f"reflected panel light within ±{100 * TOLERANCE_MAX_LUMINANCE_ERROR:g}% luminance and Δxy ≤ {TOLERANCE_MAX_DELTA_XY:g} of target at every design angle"),
+        "max_luminance_error_limit": TOLERANCE_MAX_LUMINANCE_ERROR,
+        "max_delta_xy_limit": TOLERANCE_MAX_DELTA_XY,
+        "yield_fraction": float(np.mean(sample_passes)),
+        "yield_fraction_luminance_only": float(np.mean(
+            sample_luminance_error <= TOLERANCE_MAX_LUMINANCE_ERROR)),
+        "yield_fraction_color_only": float(np.mean(sample_delta_xy <= TOLERANCE_MAX_DELTA_XY)),
+        "luminance_max_relative_error_percentiles": {
+            str(p): float(np.percentile(sample_luminance_error, p)) for p in percentiles
+        },
+        "delta_xy_max_percentiles": {
+            str(p): float(np.percentile(sample_delta_xy, p)) for p in percentiles
+        },
+        # Former spec (worst single |Rs − target| ≤ TOLERANCE_MAX_RS_ERROR), for reference.
         "max_rs_error_limit": TOLERANCE_MAX_RS_ERROR,
         "spec_wavelengths": TOLERANCE_SPEC_WAVELENGTHS,
         "spec_num_wavelengths": int(spec_mask.sum()),
-        "yield_fraction": float(np.mean(
+        "yield_fraction_max_rs_error": float(np.mean(
             sample_spec_max_error <= TOLERANCE_MAX_RS_ERROR)),
         "yield_fraction_all_wavelengths": float(np.mean(
             sample_max_error <= TOLERANCE_MAX_RS_ERROR)),
@@ -2344,7 +2524,7 @@ def main():
              "multi-start and warm start" if SEED_LOOP_COUNT > 1 else "off"))
     print("yield polish  : "
           + (f"robust merit + {YIELD_WEIGHT:g} · expected spec excess over {YIELD_SAMPLES} "
-             f"builds (softplus hinge {100 * YIELD_HINGE_WIDTH:g} pp), L-BFGS-B "
+             f"builds (softplus hinge {100 * YIELD_HINGE_WIDTH:g}%), L-BFGS-B "
              f"≤{YIELD_POLISH_MAX_ITERATIONS} it" if YIELD_POLISH else "off (score only)")
           + (f"; in the final search stage with {YIELD_SEARCH_SAMPLES} builds"
              if YIELD_IN_SEARCH else ""))
@@ -2355,8 +2535,9 @@ def main():
     print(f"thickness tol : {COATING_MATERIALS.describe_thickness_tolerance()} "
           f"({COATING_MATERIALS.name}); robust polish σ = limit/{ATLAS_TOLERANCE_SIGMA_DIVISOR:g}, "
           f"Monte Carlo uniform within ±limit")
-    print(f"display spec  : max |Rs−target| ≤ {100 * TOLERANCE_MAX_RS_ERROR:.1f}pp on "
-          f"{TOLERANCE_SPEC_WAVELENGTHS} wavelengths (band margin {BAND_MARGIN_NM:g} nm)\n")
+    print("display spec  : " + f"reflected panel light within ±{100 * TOLERANCE_MAX_LUMINANCE_ERROR:g}% luminance and Δxy ≤ {TOLERANCE_MAX_DELTA_XY:g} of target at every design angle" + " "
+          f"(max |Rs−target| ≤ {100 * TOLERANCE_MAX_RS_ERROR:.1f}pp on "
+          f"{TOLERANCE_SPEC_WAVELENGTHS} wavelengths reported for reference)\n")
 
     out_dir = Path(example_output_dir(__file__, root=OUTPUT_ROOT))
 
@@ -2404,8 +2585,8 @@ def main():
             before, after = result.yield_polish["before"], result.yield_polish["after"]
             print(f"    yield polish: score {before['score']:.4e} → {after['score']:.4e}, "
                   f"robust merit {before['robust_merit']:.4e} → {after['robust_merit']:.4e}, "
-                  f"expected excess {100 * before['expected_excess']:.2f} → "
-                  f"{100 * after['expected_excess']:.2f} pp, sample yield "
+                  f"expected excess {before['expected_excess']:.2f} → "
+                  f"{after['expected_excess']:.2f} (spec units), sample yield "
                   f"{before['sample_yield']:.1%} → {after['sample_yield']:.1%}"
                   + ("" if result.yield_polish["improved"] else " (no improvement, kept)"),
                   flush=True)
@@ -2426,16 +2607,23 @@ def main():
         print(f"    tolerance validation: {TOLERANCE_VALIDATION_SAMPLES} samples")
         result.tolerance_validation = validate_manufacturing_tolerance(
             result, seed=TOLERANCE_RANDOM_SEED + mirror_index, band_nm=band)
-        print(f"    nominal display error: max {100 * validation['s_spec_max_abs_error']:.2f}pp "
+        print(f"    nominal display error: luminance "
+              f"{100 * validation['luminance_max_relative_error']:.1f}% "
+              f"(spec ±{100 * TOLERANCE_MAX_LUMINANCE_ERROR:g}%), white Δxy "
+              f"{validation['delta_xy_max']:.4f} (spec ≤ {TOLERANCE_MAX_DELTA_XY:g}), "
+              f"max {100 * validation['s_spec_max_abs_error']:.2f}pp "
               f"({TOLERANCE_SPEC_WAVELENGTHS} wavelengths; "
               f"{100 * validation['s_target_max_abs_error']:.2f}pp incl. margins), "
               f"projector-weighted RMS {100 * validation['s_projector_weighted_rmse']:.2f}pp")
         print(f"    → tolerance yield="
               f"{result.tolerance_validation['yield_fraction']:.1%} "
-              f"at max |Rs-target| ≤ {TOLERANCE_MAX_RS_ERROR:.3f} on "
-              f"{TOLERANCE_SPEC_WAVELENGTHS} wavelengths "
-              f"({result.tolerance_validation['yield_fraction_all_wavelengths']:.1%} "
-              f"on all); suppression worst R "
+              f"at luminance ±{100 * TOLERANCE_MAX_LUMINANCE_ERROR:g}% and Δxy ≤ "
+              f"{TOLERANCE_MAX_DELTA_XY:g} (luminance only "
+              f"{result.tolerance_validation['yield_fraction_luminance_only']:.1%}, color only "
+              f"{result.tolerance_validation['yield_fraction_color_only']:.1%}; "
+              f"former max |Rs-target| ≤ {TOLERANCE_MAX_RS_ERROR:.3f} spec: "
+              f"{result.tolerance_validation['yield_fraction_max_rs_error']:.1%}); "
+              f"suppression worst R "
               f"median / 95th percentile: "
               + ", ".join(f"{name} {100 * values['50']:.2f}% / {100 * values['95']:.2f}%"
                           for name, values in result.tolerance_validation[
@@ -2554,6 +2742,8 @@ def main():
                 "robust_optimization_samples": ROBUST_OPTIMIZATION_SAMPLES,
                 "validation_samples": TOLERANCE_VALIDATION_SAMPLES,
                 "validation_sampling": "scrambled Sobol",
+                "validation_max_luminance_error": TOLERANCE_MAX_LUMINANCE_ERROR,
+                "validation_max_delta_xy": TOLERANCE_MAX_DELTA_XY,
                 "validation_max_rs_error": TOLERANCE_MAX_RS_ERROR,
             },
             "basin_hopping": {
@@ -2587,7 +2777,11 @@ def main():
                            "hops": WARM_START_HOPS,
                            "compare_fresh": WARM_START_COMPARE_FRESH,
                            "order": indices},
-            "display_spec": {"max_rs_error": TOLERANCE_MAX_RS_ERROR,
+            "display_spec": {"criterion": "luminance_and_white_point",
+                             "max_luminance_error": TOLERANCE_MAX_LUMINANCE_ERROR,
+                             "max_delta_xy": TOLERANCE_MAX_DELTA_XY,
+                             "weighting": "projector radiance × CIE 1931",
+                             "max_rs_error": TOLERANCE_MAX_RS_ERROR,
                              "wavelengths": TOLERANCE_SPEC_WAVELENGTHS,
                              "emission_threshold": EMISSION_THRESHOLD,
                              "band_margin_nm": BAND_MARGIN_NM},

@@ -26,6 +26,7 @@ from pathlib import Path
 import numpy as np
 
 from apollo14.units import nm
+from helios.photometry import cie1931_xyz_np
 from helios.coating_analysis import (
     build_geometry_cache,
     combine_paths,
@@ -270,6 +271,22 @@ def main(argv=None):
                             "design AOI range")
     if not spec_wavelengths.any():
         raise ValueError("No wavelengths satisfy the display spec")
+    # Coating spec of designs since 2026-12-28: at every design angle, the panel
+    # light each mirror reflects keeps its luminance within ±limit (relative) and
+    # its white point within Δxy ≤ limit of the target's. Older designs only
+    # carry the max |Rs − target| criterion.
+    luminance_limit = tolerance.get("validation_max_luminance_error")
+    delta_xy_limit = tolerance.get("validation_max_delta_xy")
+    color_spec = luminance_limit is not None and delta_xy_limit is not None
+    spectrum_wavelengths, spectrum_radiance = map(np.asarray, context.projector.spectrum)
+    radiance = np.interp(wavelengths * nm, spectrum_wavelengths, spectrum_radiance)
+    # cie1931_xyz_np is linear in the spectrum: unit spectra give its columns.
+    color_matrix = np.stack([np.asarray(cie1931_xyz_np(unit, wavelengths), dtype=float).reshape(-1)[:3]
+                             for unit in np.eye(len(wavelengths))], axis=1) * radiance[None, :]
+    coating_spec = (f"reflected panel light within ±{100 * luminance_limit:g}% luminance and "
+                    f"Δxy ≤ {delta_xy_limit:g} of target at every design angle" if color_spec else
+                    f"max |Rs − target| ≤ {100 * tolerance['validation_max_rs_error']:.1f} pp "
+                    f"({spec_description})")
     grid_r = np.empty((args.samples + 1, count, len(wavelengths), len(angles), 2), dtype=np.float32)
     grid_t = np.empty_like(grid_r)
     mirror_details = []
@@ -321,12 +338,23 @@ def main(argv=None):
         rs_error = np.abs(grid_r[:, index, ..., 0] - target[None, :, None])
         errors_full_band = np.max(rs_error, axis=(1, 2))
         errors = np.max(rs_error[:, spec_wavelengths][:, :, in_design_angles], axis=(1, 2))
-        coating_pass_by_mirror.append(errors[1:] <= tolerance["validation_max_rs_error"])
+        reflected = color_matrix @ grid_r[:, index][..., in_design_angles, 0]   # draw, XYZ, angle
+        expected = color_matrix @ target
+        luminance_errors = np.max(np.abs(reflected[:, 1] / expected[1] - 1.0), axis=-1)
+        delta_xy = np.max(np.linalg.norm(
+            reflected[:, :2] / reflected.sum(axis=1, keepdims=True)
+            - (expected[:2] / expected.sum())[None, :, None], axis=1), axis=-1)
+        coating_pass_by_mirror.append(
+            (luminance_errors[1:] <= luminance_limit) & (delta_xy[1:] <= delta_xy_limit)
+            if color_spec else errors[1:] <= tolerance["validation_max_rs_error"])
         mirror_details.append(
             {
                 "mirror": index,
                 "aoi_min_deg": float(actual_angles[index].min()),
                 "aoi_max_deg": float(actual_angles[index].max()),
+                "coating_spec": coating_spec,
+                "max_luminance_error": float(luminance_errors[0]),
+                "max_delta_xy": float(delta_xy[0]),
                 "max_rs_error": float(errors[0]),
                 "max_rs_error_spec": spec_description,
                 "max_rs_error_full_band": float(errors_full_band[0]),
@@ -339,6 +367,9 @@ def main(argv=None):
                 "nominal_indices_outside_support": model.outside_index_support(model.indices),
                 "saved_tolerance_validation": record["result"].get("tolerance_validation"),
                 "rs_max_error_percentiles": _percentiles(errors[1:]) if args.samples else None,
+                "luminance_error_percentiles": (_percentiles(luminance_errors[1:])
+                                                if args.samples else None),
+                "delta_xy_percentiles": _percentiles(delta_xy[1:]) if args.samples else None,
             }
         )
     print(
@@ -467,7 +498,14 @@ def main(argv=None):
         )
     for detail in mirror_details:
         index = detail["mirror"]
-        if detail["max_rs_error"] > tolerance["validation_max_rs_error"]:
+        if color_spec and (detail["max_luminance_error"] > luminance_limit
+                           or detail["max_delta_xy"] > delta_xy_limit):
+            issues.append(
+                f"M{index}: nominal luminance error {100 * detail['max_luminance_error']:.1f}% / "
+                f"white Δxy {detail['max_delta_xy']:.4f} exceeds the saved coating criterion "
+                f"(±{100 * luminance_limit:g}%, ≤ {delta_xy_limit:g})."
+            )
+        if not color_spec and detail["max_rs_error"] > tolerance["validation_max_rs_error"]:
             issues.append(
                 f"M{index}: nominal Rs error {100 * detail['max_rs_error']:.2f}pp exceeds the "
                 f"saved coating criterion {100 * tolerance['validation_max_rs_error']:.1f}pp "
@@ -497,6 +535,9 @@ def main(argv=None):
         "minimum_point_ratio_to_ideal": args.minimum_point_ratio,
         "maximum_delta_xy_from_ideal": args.maximum_color_shift,
         "d65_reporting_limit": 0.01,
+        "coating_spec": coating_spec,
+        "coating_max_luminance_error_limit": luminance_limit,
+        "coating_max_delta_xy_limit": delta_xy_limit,
         "coating_max_rs_error_limit": tolerance["validation_max_rs_error"],
         "criteria_status": "configurable diagnostic criteria, not manufacturing acceptance specifications",
     }
